@@ -1,0 +1,5 @@
+.blood/
+target/
+*.wasm
+blood-evm
+bench/compare/rust_revm/target/

@@ -1,0 +1,87 @@
+namespace blood_evm_wasm
+
+pub const WASM_STATUS_SUCCESS: u32 = 0u32
+pub const WASM_STATUS_REVERT: u32 = 1u32
+pub const WASM_STATUS_HALT: u32 = 2u32
+pub const WASM_MAX_GAS_LIMIT: u64 = 30_000_000
+
+/// Runs Cancun-spec Fibonacci(n) EVM bytecode (`n` clamped to `0..=255`) inside a zero-import
+/// WebAssembly module and returns the low 64 bits of the resulting 256-bit EVM return word.
+@export("evm_run_cancun_fib")
+pub fn evm_run_cancun_fib(n: u64) -> u64 {
+    let steps: u8 = if n > 255 { 255u8 } else { n.to_u8() }
+    let code: [u8; 34] = [
+        0x60u8, 0x00u8, 0x60u8, 0x01u8, 0x60u8, steps,
+        0x5Bu8, 0x80u8, 0x15u8, 0x60u8, 0x18u8, 0x57u8,
+        0x60u8, 0x01u8, 0x90u8, 0x03u8, 0x91u8, 0x81u8,
+        0x01u8, 0x90u8, 0x91u8, 0x60u8, 0x06u8, 0x56u8,
+        0x5Bu8, 0x50u8, 0x50u8, 0x60u8, 0x00u8, 0x52u8,
+        0x60u8, 0x20u8, 0x60u8, 0x00u8,
+    ]
+    let full: Vec<u8> = Vec.with_capacity<u8>(35)
+    full.push_bytes(code)
+    full.push(0xF3u8)
+    let res: blood_evm.ExecutionResult = blood_evm.run_bytecode(
+        blood_evm.SpecId.Cancun,
+        full,
+        [],
+        100_000,
+    )
+    match res.outcome {
+        .Success { output, .. } => {
+            if output.len() == 32 {
+                let v: blood_u256.U256 = blood_u256.U256.from_be_bytes(output) ?? blood_u256.ZERO
+                return v.w0
+            }
+            0
+        }
+        _ => 0
+    }
+}
+
+/// Executes arbitrary Cancun-spec EVM bytecode with `calldata` and `gas_limit` (capped at 30M).
+/// Writes output bytes into `out_buf` (truncated to `out_buf.len()`), sets `gas_used` and
+/// `out_len` (full output byte count), and returns an explicit status code:
+/// `0 = Success`, `1 = Revert`, `2 = Halt`.
+@export("evm_exec_bytecode")
+pub fn evm_exec_bytecode(
+    code: [u8],
+    calldata: [u8],
+    gas_limit: u64,
+    mut out_buf: [u8],
+    mut gas_used: u64,
+    mut out_len: u32,
+) -> u32 {
+    let capped_gas: u64 = if gas_limit > WASM_MAX_GAS_LIMIT { WASM_MAX_GAS_LIMIT } else { gas_limit }
+    let res: blood_evm.ExecutionResult = blood_evm.run_bytecode(
+        blood_evm.SpecId.Cancun,
+        code,
+        calldata,
+        capped_gas,
+    )
+    gas_used = res.gas_used
+    match res.outcome {
+        .Success { output, .. } => {
+            let total: u64 = output.len()
+            out_len = if total > std.u32.MAX.to_u64() { std.u32.MAX } else { total.to_u32() }
+            let copy_n: u64 = if total < out_buf.len() { total } else { out_buf.len() }
+            for i in 0..copy_n {
+                out_buf[i] = output[i]
+            }
+            WASM_STATUS_SUCCESS
+        }
+        .Revert { output } => {
+            let total: u64 = output.len()
+            out_len = if total > std.u32.MAX.to_u64() { std.u32.MAX } else { total.to_u32() }
+            let copy_n: u64 = if total < out_buf.len() { total } else { out_buf.len() }
+            for i in 0..copy_n {
+                out_buf[i] = output[i]
+            }
+            WASM_STATUS_REVERT
+        }
+        .Halt { .. } => {
+            out_len = 0u32
+            WASM_STATUS_HALT
+        }
+    }
+}

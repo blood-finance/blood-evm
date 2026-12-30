@@ -1,0 +1,429 @@
+namespace blood_evm
+
+/// High-level Cancun/Constantinople/Frontier EVM engine.
+pub struct Evm {
+    pub spec: SpecId
+    pub block: BlockEnv
+    pub state: WorldState
+    pub trace_enabled: bool
+}
+
+pub fn Evm.new(spec: SpecId) -> Evm {
+    Evm {
+        spec,
+        block: BlockEnv.default(),
+        state: WorldState.new(),
+        trace_enabled: false,
+    }
+}
+
+pub fn Evm.with_env(spec: SpecId, move block: BlockEnv, move state: WorldState) -> Evm {
+    Evm {
+        spec,
+        block: move block,
+        state: move state,
+        trace_enabled: false,
+    }
+}
+
+priv fn rejected_tx_result(reason: HaltReason, gas_limit: u64) -> ExecutionResult {
+    ExecutionResult {
+        outcome: ExecutionOutcome.Halt { reason },
+        gas_used: 0,
+        gas_refunded: 0,
+        gas_remaining: gas_limit,
+        logs: Vec.new<Log>(),
+        created_address: .None,
+        trace: Vec.new<TraceStep>(),
+    }
+}
+
+/// Executes a single raw bytecode frame WITHOUT charging 21,000 transaction intrinsic gas.
+/// Used for Ethereum Foundation VMTests, direct bytecode runs, and raw execution benchmarking.
+pub fn Evm.execute_frame(mut evm: Evm, move frame: CallFrame) -> ExecutionResult {
+    let gas_limit: u64 = frame.gas_limit
+    let empty_al: Vec<AccessListItem> = Vec.new<AccessListItem>()
+    evm.state.begin_tx(evm.spec, frame.caller, frame.address, evm.block.coinbase, empty_al)
+    let cp: Checkpoint = evm.state.checkpoint()
+    let trace: Vec<TraceStep> = Vec.new<TraceStep>()
+
+    let res: FrameResult = run_frame(
+        evm.spec,
+        evm.block,
+        mut evm.state,
+        frame,
+        evm.trace_enabled,
+        mut trace,
+    )
+
+    let failed: bool = match res.outcome {
+        .Success { .. } => false
+        .Revert { .. } | .Halt { .. } => true
+    }
+    if failed {
+        evm.state.revert(cp)
+    }
+
+    let raw_used: u64 = gas_limit - res.gas_remaining
+    let refunded: u64 = if failed {
+        0
+    } else {
+        cap_refund(evm.spec, raw_used, evm.state.refund)
+    }
+    let final_used: u64 = raw_used - refunded
+    let final_rem: u64 = gas_limit - final_used
+
+    let logs_out: Vec<Log> = Vec.with_capacity<Log>(evm.state.logs.len())
+    for i in 0..evm.state.logs.len() {
+        let t_copy: Vec<B256> = Vec.with_capacity<B256>(evm.state.logs[i].topics.len())
+        for ti in 0..evm.state.logs[i].topics.len() {
+            t_copy.push(evm.state.logs[i].topics[ti])
+        }
+        let d_copy: Vec<u8> = Vec.with_capacity<u8>(evm.state.logs[i].data.len())
+        d_copy.push_bytes(evm.state.logs[i].data)
+        logs_out.push(Log {
+            address: evm.state.logs[i].address,
+            topics: move t_copy,
+            data: move d_copy,
+        })
+    }
+    evm.state.finalize_tx(evm.spec)
+
+    ExecutionResult {
+        outcome: move res.outcome,
+        gas_used: final_used,
+        gas_refunded: refunded,
+        gas_remaining: final_rem,
+        logs: move logs_out,
+        created_address: .None,
+        trace: move trace,
+    }
+}
+
+/// Core transaction runner with optional state commit (`commit = true` mutates `evm.state`,
+/// `commit = false` rolls back all state changes after execution — matching `revm`'s `transact()`).
+priv fn Evm.transact_inner(mut evm: Evm, move tx: TxEnv, commit: bool) -> ExecutionResult {
+    let is_create: bool = tx.to.is_none()
+
+    // Pre-execution validation BEFORE any state mutation:
+    // 1. EIP-3860 initcode size limit
+    if is_create && evm.spec.has_cancun() && tx.data.len() > MAX_INITCODE_SIZE {
+        return rejected_tx_result(HaltReason.CreateInitCodeSizeLimit, tx.gas_limit)
+    }
+
+    // 2. Intrinsic gas (21000 + calldata + create + EIP-2930 access lists)
+    let intrinsic: u64 = tx_intrinsic_gas(evm.spec, is_create, tx.data, tx.access_list)
+        ?? return rejected_tx_result(HaltReason.OutOfGas, tx.gas_limit)
+    if tx.gas_limit < intrinsic {
+        return rejected_tx_result(HaltReason.OutOfGas, tx.gas_limit)
+    }
+
+    // 3. EIP-3607: reject transactions from senders with deployed code
+    if evm.state.code_len(tx.caller) != 0 {
+        return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    }
+
+    // 4. EIP-2681: sender nonce must be < u64::MAX, and tx.nonce must match sender nonce
+    let sender_nonce: u64 = evm.state.nonce_of(tx.caller)
+    if sender_nonce == std.u64.MAX || tx.nonce != sender_nonce {
+        return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    }
+
+    // 5. EIP-1559: effective gas_price >= block.basefee on Cancun
+    if evm.spec.has_cancun() && blood_u256.lt(tx.gas_price, evm.block.basefee) {
+        return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    }
+
+    // 6. Checked balance sufficiency: sender_balance >= tx.value + tx.gas_limit * tx.gas_price
+    let max_gas_fee: blood_u256.U256 = blood_u256.checked_mul(
+        blood_u256.U256.from_u64(tx.gas_limit),
+        tx.gas_price,
+    ) ?? return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    let total_upfront: blood_u256.U256 = blood_u256.checked_add(tx.value, max_gas_fee)
+        ?? return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    if blood_u256.lt(evm.state.balance_of(tx.caller), total_upfront) {
+        return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    }
+
+    let target: Address = match tx.to {
+        .Some(a) => a
+        .None => compute_create_address(tx.caller, sender_nonce)
+    }
+
+    evm.state.begin_tx(evm.spec, tx.caller, target, evm.block.coinbase, tx.access_list)
+    let outer_cp: Checkpoint = evm.state.checkpoint()
+
+    // Deduct upfront gas fee and increment sender nonce (persist even on revert/halt).
+    evm.state.sub_balance(tx.caller, max_gas_fee)
+    let _prev_nonce = evm.state.inc_nonce(tx.caller)
+
+    let exec_gas_limit: u64 = tx.gas_limit - intrinsic
+    let cp: Checkpoint = evm.state.checkpoint()
+    let trace: Vec<TraceStep> = Vec.new<TraceStep>()
+
+    let outcome: ExecutionOutcome = ExecutionOutcome.Success { reason: SuccessReason.Stop, output: Vec.new<u8>() }
+    let gas_rem: u64 = exec_gas_limit
+    let created: Option<Address> = .None
+
+    if is_create {
+        // EIP-684 + EIP-7610: check collision BEFORE touching/incrementing/deploying on `target`!
+        if evm.state.has_create_collision(target) {
+            evm.state.revert(cp)
+            outcome = ExecutionOutcome.Halt { reason: HaltReason.CreateCollision }
+            gas_rem = 0
+        } else {
+            let _idx = evm.state.touch_account(target, true)
+            if evm.spec.has_spurious_dragon() {
+                let _n = evm.state.inc_nonce(target)
+            }
+            if !evm.state.transfer(tx.caller, target, tx.value) {
+                evm.state.revert(cp)
+                outcome = ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }
+                gas_rem = 0
+            } else {
+                let jd: Vec<u8> = analyze_jumpdests(tx.data)
+                let frame: CallFrame = CallFrame {
+                    address: target,
+                    caller: tx.caller,
+                    code_address: target,
+                    origin: tx.origin,
+                    value: tx.value,
+                    gas_price: tx.gas_price,
+                    calldata: Vec.new<u8>(),
+                    code: move tx.data,
+                    jumpdests: move jd,
+                    blob_hashes: move tx.blob_hashes,
+                    gas_limit: exec_gas_limit,
+                    is_static: false,
+                    depth: 0,
+                }
+                let res: FrameResult = run_frame(
+                    evm.spec,
+                    evm.block,
+                    mut evm.state,
+                    frame,
+                    evm.trace_enabled,
+                    mut trace,
+                )
+                match move res.outcome {
+                    .Success { output, .. } => {
+                        let dep_len: u64 = output.len()
+                        let invalid_ef: bool = evm.spec.has_cancun() && dep_len > 0 && output[0] == 0xEFu8
+                        let too_big: bool = evm.spec.has_spurious_dragon() && dep_len > MAX_CODE_SIZE
+                        let deposit_gas: u64 = dep_len * GAS_CODE_DEPOSIT_PER_BYTE
+                        if invalid_ef {
+                            evm.state.revert(cp)
+                            outcome = ExecutionOutcome.Halt { reason: HaltReason.InvalidCodePrefix }
+                            gas_rem = 0
+                        } else if too_big {
+                            evm.state.revert(cp)
+                            outcome = ExecutionOutcome.Halt { reason: HaltReason.CreateContractSizeLimit }
+                            gas_rem = 0
+                        } else if res.gas_remaining < deposit_gas {
+                            evm.state.revert(cp)
+                            outcome = ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }
+                            gas_rem = 0
+                        } else {
+                            evm.state.deploy_code(target, output)
+                            gas_rem = res.gas_remaining - deposit_gas
+                            outcome = ExecutionOutcome.Success { reason: SuccessReason.Return, output: move output }
+                            created = .Some(target)
+                        }
+                    }
+                    .Revert { output } => {
+                        evm.state.revert(cp)
+                        gas_rem = res.gas_remaining
+                        outcome = ExecutionOutcome.Revert { output: move output }
+                    }
+                    .Halt { reason } => {
+                        evm.state.revert(cp)
+                        gas_rem = 0
+                        outcome = ExecutionOutcome.Halt { reason }
+                    }
+                }
+            }
+        }
+    } else {
+        if !evm.state.transfer(tx.caller, target, tx.value) {
+            evm.state.revert(cp)
+            outcome = ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }
+            gas_rem = 0
+        } else if is_precompile(evm.spec, target) {
+            let p_res: PrecompileOutcome = execute_precompile(evm.spec, target, tx.data, exec_gas_limit)
+            match move p_res {
+                .Ok { gas_used, output } => {
+                    gas_rem = exec_gas_limit - gas_used
+                    outcome = ExecutionOutcome.Success { reason: SuccessReason.Return, output: move output }
+                }
+                .OutOfGas => {
+                    evm.state.revert(cp)
+                    gas_rem = 0
+                    outcome = ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }
+                }
+                .Error => {
+                    evm.state.revert(cp)
+                    gas_rem = 0
+                    outcome = ExecutionOutcome.Halt { reason: HaltReason.PrecompileError }
+                }
+            }
+        } else {
+            let code_vec: Vec<u8> = Vec.new<u8>()
+            let jd_vec: Vec<u8> = Vec.new<u8>()
+            if evm.state.account_index.get_view(target) is .Some(idx) {
+                if !evm.state.accounts[idx].code.is_empty() {
+                    code_vec.push_bytes(evm.state.accounts[idx].code)
+                    jd_vec.push_bytes(evm.state.accounts[idx].jumpdests)
+                }
+            }
+            if code_vec.is_empty() {
+                gas_rem = exec_gas_limit
+                outcome = ExecutionOutcome.Success { reason: SuccessReason.Stop, output: Vec.new<u8>() }
+            } else {
+                let frame: CallFrame = CallFrame {
+                    address: target,
+                    caller: tx.caller,
+                    code_address: target,
+                    origin: tx.origin,
+                    value: tx.value,
+                    gas_price: tx.gas_price,
+                    calldata: move tx.data,
+                    code: move code_vec,
+                    jumpdests: move jd_vec,
+                    blob_hashes: move tx.blob_hashes,
+                    gas_limit: exec_gas_limit,
+                    is_static: false,
+                    depth: 0,
+                }
+                let res: FrameResult = run_frame(
+                    evm.spec,
+                    evm.block,
+                    mut evm.state,
+                    frame,
+                    evm.trace_enabled,
+                    mut trace,
+                )
+                match move res.outcome {
+                    .Success { reason, output } => {
+                        gas_rem = res.gas_remaining
+                        outcome = ExecutionOutcome.Success { reason, output: move output }
+                    }
+                    .Revert { output } => {
+                        evm.state.revert(cp)
+                        gas_rem = res.gas_remaining
+                        outcome = ExecutionOutcome.Revert { output: move output }
+                    }
+                    .Halt { reason } => {
+                        evm.state.revert(cp)
+                        gas_rem = 0
+                        outcome = ExecutionOutcome.Halt { reason }
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_used: u64 = tx.gas_limit - gas_rem
+    let failed: bool = match outcome {
+        .Success { .. } => false
+        .Revert { .. } | .Halt { .. } => true
+    }
+    let refunded: u64 = if failed {
+        0
+    } else {
+        cap_refund(evm.spec, raw_used, evm.state.refund)
+    }
+    let final_used: u64 = raw_used - refunded
+    let final_rem: u64 = tx.gas_limit - final_used
+
+    // Refund unused gas (`final_rem * tx.gas_price`) to caller and credit coinbase tip.
+    let refund_wei: blood_u256.U256 = blood_u256.wrapping_mul(
+        blood_u256.U256.from_u64(final_rem),
+        tx.gas_price,
+    )
+    evm.state.add_balance(tx.caller, refund_wei)
+
+    let tip_price: blood_u256.U256 = if evm.spec.has_cancun() {
+        blood_u256.wrapping_sub(tx.gas_price, evm.block.basefee)
+    } else {
+        tx.gas_price
+    }
+    let coinbase_fee: blood_u256.U256 = blood_u256.wrapping_mul(
+        blood_u256.U256.from_u64(final_used),
+        tip_price,
+    )
+    evm.state.add_balance(evm.block.coinbase, coinbase_fee)
+
+    let logs_out: Vec<Log> = Vec.with_capacity<Log>(evm.state.logs.len())
+    for i in 0..evm.state.logs.len() {
+        let t_copy: Vec<B256> = Vec.with_capacity<B256>(evm.state.logs[i].topics.len())
+        for ti in 0..evm.state.logs[i].topics.len() {
+            t_copy.push(evm.state.logs[i].topics[ti])
+        }
+        let d_copy: Vec<u8> = Vec.with_capacity<u8>(evm.state.logs[i].data.len())
+        d_copy.push_bytes(evm.state.logs[i].data)
+        logs_out.push(Log {
+            address: evm.state.logs[i].address,
+            topics: move t_copy,
+            data: move d_copy,
+        })
+    }
+
+    if commit {
+        evm.state.finalize_tx(evm.spec)
+    } else {
+        evm.state.revert(outer_cp)
+        evm.state.transient.clear()
+        evm.state.tx_original_storage.clear()
+        evm.state.journal.clear()
+    }
+
+    ExecutionResult {
+        outcome: move outcome,
+        gas_used: final_used,
+        gas_refunded: refunded,
+        gas_remaining: final_rem,
+        logs: move logs_out,
+        created_address: created,
+        trace: move trace,
+    }
+}
+
+/// Executes a full Ethereum transaction and commits state mutations to `evm.state`.
+pub fn Evm.transact(mut evm: Evm, move tx: TxEnv) -> ExecutionResult {
+    evm.transact_inner(move tx, true)
+}
+
+/// Executes a full Ethereum transaction (validation, gas accounting, execution, logs) without
+/// committing state changes to `evm.state` — symmetric to `revm`'s non-committing `Evm::transact()`.
+pub fn Evm.transact_readonly(mut evm: Evm, move tx: TxEnv) -> ExecutionResult {
+    evm.transact_inner(move tx, false)
+}
+
+/// Convenience one-shot bytecode runner (raw frame execution without 21,000 tx intrinsic gas).
+pub fn run_bytecode(spec: SpecId, code: [u8], calldata: [u8], gas_limit: u64) -> ExecutionResult {
+    let evm: Evm = Evm.new(spec)
+    let caller: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    let code_vec: Vec<u8> = Vec.with_capacity<u8>(code.len())
+    code_vec.push_bytes(code)
+    let jd: Vec<u8> = analyze_jumpdests(code)
+    let cd_vec: Vec<u8> = Vec.with_capacity<u8>(calldata.len())
+    cd_vec.push_bytes(calldata)
+    let frame: CallFrame = CallFrame {
+        address: target,
+        caller,
+        code_address: target,
+        origin: caller,
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: move cd_vec,
+        code: move code_vec,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<B256>(),
+        gas_limit,
+        is_static: false,
+        depth: 0,
+    }
+    evm.execute_frame(move frame)
+}

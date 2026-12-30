@@ -1,0 +1,45 @@
+namespace blood_evm_wasm
+
+test "wasm_exports_fib_and_exec_bytecode" {
+    assert evm_run_cancun_fib(0) == 0
+    assert evm_run_cancun_fib(10) == 55
+    assert evm_run_cancun_fib(100) == 0x33db76a7c594bfc3u64
+    // Clamped > 255 does not trap and equals fib(255) low 64 bits
+    assert evm_run_cancun_fib(300) == evm_run_cancun_fib(255)
+
+    // Success case with exact gas_used, out_len, and output bytes
+    let code: [u8; 9] = [0x60u8, 0x2Au8, 0x5Fu8, 0x52u8, 0x60u8, 0x20u8, 0x5Fu8, 0xF3u8, 0x00u8]
+    let out_buf: [u8; 32] = [0u8; 32]
+    let gas_used: u64 = 0
+    let out_len: u32 = 0u32
+    let st: u32 = evm_exec_bytecode(code, [], 100_000, mut out_buf, mut gas_used, mut out_len)
+    assert st == WASM_STATUS_SUCCESS
+    assert gas_used == 16
+    assert out_len == 32u32
+    assert out_buf[31] == 0x2Au8
+
+    // Success with truncated out_buf (out_buf smaller than output)
+    let small_buf: [u8; 2] = [0u8; 2]
+    let st_tr: u32 = evm_exec_bytecode([0x63u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x5Fu8, 0x52u8, 0x60u8, 0x04u8, 0x60u8, 0x1Cu8, 0xF3u8], [], 100_000, mut small_buf, mut gas_used, mut out_len)
+    assert st_tr == WASM_STATUS_SUCCESS
+    assert out_len == 4u32
+    assert small_buf[0] == 0xDEu8
+    assert small_buf[1] == 0xADu8
+
+    // Revert case (status 1, output preserved, truncated buffer works)
+    let rev_code: [u8; 8] = [0x60u8, 0xABu8, 0x5Fu8, 0x53u8, 0x60u8, 0x01u8, 0x5Fu8, 0xFDu8]
+    let rev_buf: [u8; 4] = [0u8; 4]
+    let st_rev: u32 = evm_exec_bytecode(rev_code, [], 100_000, mut rev_buf, mut gas_used, mut out_len)
+    assert st_rev == WASM_STATUS_REVERT
+    assert gas_used > 0 && gas_used < 100_000
+    assert out_len == 1u32
+    assert rev_buf[0] == 0xABu8
+
+    // Halt case + gas_limit capping above WASM_MAX_GAS_LIMIT (30M)
+    let halt_buf: [u8; 4] = [0u8; 4]
+    out_len = 99u32
+    let st_halt: u32 = evm_exec_bytecode([0xFEu8], [], 999_999_999_999, mut halt_buf, mut gas_used, mut out_len)
+    assert st_halt == WASM_STATUS_HALT
+    assert gas_used == WASM_MAX_GAS_LIMIT
+    assert out_len == 0u32
+}

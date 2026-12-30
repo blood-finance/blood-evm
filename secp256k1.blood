@@ -1,0 +1,302 @@
+namespace blood_evm
+
+// Pure-Blood, zero-capability (`caps: []`) secp256k1 elliptic curve public key recovery
+// for Ethereum precompile `0x01` (`ecRecover`).
+//
+// Curve equation over `F_p`: `y^2 = x^3 + 7 (mod p)`.
+
+/// Field prime `p = 2^256 - 2^32 - 977`.
+const SECP_P: blood_u256.U256 = blood_u256.U256 {
+    w3: 0xFFFF_FFFF_FFFF_FFFFu64,
+    w2: 0xFFFF_FFFF_FFFF_FFFFu64,
+    w1: 0xFFFF_FFFF_FFFF_FFFFu64,
+    w0: 0xFFFF_FFFE_FFFF_FC2Fu64,
+}
+
+/// `p - 2` for Fermat inversion `a^(p - 2) mod p`.
+const SECP_P_MINUS_2: blood_u256.U256 = blood_u256.U256 {
+    w3: 0xFFFF_FFFF_FFFF_FFFFu64,
+    w2: 0xFFFF_FFFF_FFFF_FFFFu64,
+    w1: 0xFFFF_FFFF_FFFF_FFFFu64,
+    w0: 0xFFFF_FFFE_FFFF_FC2Du64,
+}
+
+/// `(p + 1) / 4` for square root `y = rhs^((p + 1) / 4) mod p` (since `p == 3 mod 4`).
+const SECP_P_PLUS_1_DIV_4: blood_u256.U256 = blood_u256.U256 {
+    w3: 0x3FFF_FFFF_FFFF_FFFFu64,
+    w2: 0xFFFF_FFFF_FFFF_FFFFu64,
+    w1: 0xFFFF_FFFF_FFFF_FFFFu64,
+    w0: 0xFFFF_FFFF_BFFF_FF0Cu64,
+}
+
+/// Subgroup order `n`.
+const SECP_N: blood_u256.U256 = blood_u256.U256 {
+    w3: 0xFFFF_FFFF_FFFF_FFFFu64,
+    w2: 0xFFFF_FFFF_FFFF_FFFEu64,
+    w1: 0xBAAE_DCE6_AF48_A03Bu64,
+    w0: 0xBFD2_5E8C_D036_4141u64,
+}
+
+/// `n - 2` for Fermat inversion `a^(n - 2) mod n`.
+const SECP_N_MINUS_2: blood_u256.U256 = blood_u256.U256 {
+    w3: 0xFFFF_FFFF_FFFF_FFFFu64,
+    w2: 0xFFFF_FFFF_FFFF_FFFEu64,
+    w1: 0xBAAE_DCE6_AF48_A03Bu64,
+    w0: 0xBFD2_5E8C_D036_413Fu64,
+}
+
+/// Generator `G.x`.
+const SECP_GX: blood_u256.U256 = blood_u256.U256 {
+    w3: 0x79BE_667E_F9DC_BBACu64,
+    w2: 0x55A0_6295_CE87_0B07u64,
+    w1: 0x029B_FCDB_2DCE_28D9u64,
+    w0: 0x59F2_815B_16F8_1798u64,
+}
+
+/// Generator `G.y`.
+const SECP_GY: blood_u256.U256 = blood_u256.U256 {
+    w3: 0x483A_DA77_26A3_C465u64,
+    w2: 0x5DA4_FBFC_0E11_08A8u64,
+    w1: 0xFD17_B448_A685_5419u64,
+    w0: 0x9C47_D08F_FB10_D4B8u64,
+}
+
+/// Projective Jacobian point `(X : Y : Z)` representing affine `(X / Z^2, Y / Z^3)`.
+@derive(Eq)
+priv struct JacPoint {
+    x: blood_u256.U256
+    y: blood_u256.U256
+    z: blood_u256.U256
+    inf: bool
+}
+
+const JAC_INF: JacPoint = JacPoint {
+    x: blood_u256.ZERO,
+    y: blood_u256.ONE,
+    z: blood_u256.ZERO,
+    inf: true,
+}
+
+@inline
+priv fn fp_add(a: blood_u256.U256, b: blood_u256.U256) -> blood_u256.U256 {
+    let (sum, carry) = blood_u256.overflowing_add(a, b)
+    if carry || blood_u256.ge(sum, SECP_P) {
+        blood_u256.wrapping_sub(sum, SECP_P)
+    } else {
+        sum
+    }
+}
+
+@inline
+priv fn fp_sub(a: blood_u256.U256, b: blood_u256.U256) -> blood_u256.U256 {
+    if blood_u256.ge(a, b) {
+        blood_u256.wrapping_sub(a, b)
+    } else {
+        blood_u256.wrapping_add(blood_u256.wrapping_sub(SECP_P, b), a)
+    }
+}
+
+@inline
+priv fn fp_mul(a: blood_u256.U256, b: blood_u256.U256) -> blood_u256.U256 {
+    blood_u256.mulmod(a, b, SECP_P)
+}
+
+@inline
+priv fn fp_sqr(a: blood_u256.U256) -> blood_u256.U256 {
+    blood_u256.mulmod(a, a, SECP_P)
+}
+
+@inline
+priv fn fp_inv(a: blood_u256.U256) -> blood_u256.U256 {
+    blood_u256.mod_pow(a, SECP_P_MINUS_2, SECP_P)
+}
+
+@inline
+priv fn fn_mul(a: blood_u256.U256, b: blood_u256.U256) -> blood_u256.U256 {
+    blood_u256.mulmod(a, b, SECP_N)
+}
+
+@inline
+priv fn fn_inv(a: blood_u256.U256) -> blood_u256.U256 {
+    blood_u256.mod_pow(a, SECP_N_MINUS_2, SECP_N)
+}
+
+@inline
+priv fn fn_neg(a: blood_u256.U256) -> blood_u256.U256 {
+    let r: blood_u256.U256 = blood_u256.evm_mod(a, SECP_N)
+    if r.is_zero() {
+        blood_u256.ZERO
+    } else {
+        blood_u256.wrapping_sub(SECP_N, r)
+    }
+}
+
+/// Jacobian doubling for `y^2 = x^3 + 7` (`a = 0`).
+priv fn jac_double(p: JacPoint) -> JacPoint {
+    if p.inf || p.y.is_zero() || p.z.is_zero() {
+        return JAC_INF
+    }
+    let y2: blood_u256.U256 = fp_sqr(p.y)
+    let xy2: blood_u256.U256 = fp_mul(p.x, y2)
+    let s2: blood_u256.U256 = fp_add(xy2, xy2)
+    let s: blood_u256.U256 = fp_add(s2, s2) // 4 * X * Y^2
+
+    let x2: blood_u256.U256 = fp_sqr(p.x)
+    let m: blood_u256.U256 = fp_add(fp_add(x2, x2), x2) // 3 * X^2
+
+    let x3: blood_u256.U256 = fp_sub(fp_sqr(m), fp_add(s, s)) // M^2 - 2*S
+
+    let y4: blood_u256.U256 = fp_sqr(y2)
+    let y4_2: blood_u256.U256 = fp_add(y4, y4)
+    let y4_4: blood_u256.U256 = fp_add(y4_2, y4_2)
+    let y4_8: blood_u256.U256 = fp_add(y4_4, y4_4) // 8 * Y^4
+
+    let y3: blood_u256.U256 = fp_sub(fp_mul(m, fp_sub(s, x3)), y4_8)
+    let yz: blood_u256.U256 = fp_mul(p.y, p.z)
+    let z3: blood_u256.U256 = fp_add(yz, yz) // 2 * Y * Z
+
+    JacPoint { x: x3, y: y3, z: z3, inf: false }
+}
+
+/// Complete Jacobian point addition handling infinity, equal points, and inverses.
+priv fn jac_add(p: JacPoint, q: JacPoint) -> JacPoint {
+    if p.inf || p.z.is_zero() {
+        return q
+    }
+    if q.inf || q.z.is_zero() {
+        return p
+    }
+    let z1z1: blood_u256.U256 = fp_sqr(p.z)
+    let z2z2: blood_u256.U256 = fp_sqr(q.z)
+    let u1: blood_u256.U256 = fp_mul(p.x, z2z2)
+    let u2: blood_u256.U256 = fp_mul(q.x, z1z1)
+    let s1: blood_u256.U256 = fp_mul(p.y, fp_mul(q.z, z2z2))
+    let s2: blood_u256.U256 = fp_mul(q.y, fp_mul(p.z, z1z1))
+
+    if u1 == u2 {
+        if s1 == s2 {
+            return jac_double(p)
+        }
+        return JAC_INF
+    }
+
+    let h: blood_u256.U256 = fp_sub(u2, u1)
+    let r: blood_u256.U256 = fp_sub(s2, s1)
+    let h2: blood_u256.U256 = fp_sqr(h)
+    let h3: blood_u256.U256 = fp_mul(h, h2)
+    let u1h2: blood_u256.U256 = fp_mul(u1, h2)
+
+    let x3: blood_u256.U256 = fp_sub(fp_sub(fp_sqr(r), h3), fp_add(u1h2, u1h2))
+    let y3: blood_u256.U256 = fp_sub(fp_mul(r, fp_sub(u1h2, x3)), fp_mul(s1, h3))
+    let z3: blood_u256.U256 = fp_mul(h, fp_mul(p.z, q.z))
+
+    JacPoint { x: x3, y: y3, z: z3, inf: false }
+}
+
+@inline
+priv fn u256_bit(v: blood_u256.U256, idx: u64) -> bool {
+    let limb_idx: u64 = idx / 64
+    let bit: u64 = idx % 64
+    let w: u64 = if limb_idx == 0 {
+        v.w0
+    } else if limb_idx == 1 {
+        v.w1
+    } else if limb_idx == 2 {
+        v.w2
+    } else {
+        v.w3
+    }
+    ((w >> bit) & 1u64) != 0
+}
+
+/// Shamir's dual scalar multiplication `u1 * P + u2 * Q`.
+priv fn dual_scalar_mul(
+    u1: blood_u256.U256,
+    p: JacPoint,
+    u2: blood_u256.U256,
+    q: JacPoint,
+) -> JacPoint {
+    let pq: JacPoint = jac_add(p, q)
+    let b1: u64 = u1.bit_len()
+    let b2: u64 = u2.bit_len()
+    let top: u64 = if b1 > b2 { b1 } else { b2 }
+    let acc: JacPoint = JAC_INF
+    let i: u64 = top
+    while i > 0 {
+        i -= 1
+        acc = jac_double(acc)
+        let k1: bool = u256_bit(u1, i)
+        let k2: bool = u256_bit(u2, i)
+        if k1 && k2 {
+            acc = jac_add(acc, pq)
+        } else if k1 {
+            acc = jac_add(acc, p)
+        } else if k2 {
+            acc = jac_add(acc, q)
+        }
+    }
+    acc
+}
+
+/// Recovers the 20-byte Ethereum signer address from `(msg_hash, v, r, s)`.
+/// Returns `.None` if `v` is not `27`/`28`, `r`/`s` are out of range `[1, n-1]`,
+/// `r` is not a valid x-coordinate on secp256k1, or the recovered point is at infinity.
+pub fn ecrecover(
+    msg_hash: [u8; 32],
+    v: u8,
+    r: blood_u256.U256,
+    s: blood_u256.U256,
+) -> Option<[u8; 20]> {
+    if v != 27u8 && v != 28u8 {
+        return .None
+    }
+    if r.is_zero() || blood_u256.ge(r, SECP_N) {
+        return .None
+    }
+    if s.is_zero() || blood_u256.ge(s, SECP_N) {
+        return .None
+    }
+    // `r` is the x-coordinate of point `R`; must be strictly less than `p` (since `n < p`, guaranteed).
+    let r2: blood_u256.U256 = fp_sqr(r)
+    let r3: blood_u256.U256 = fp_mul(r2, r)
+    let rhs: blood_u256.U256 = fp_add(r3, blood_u256.U256.from_u64(7))
+    let y: blood_u256.U256 = blood_u256.mod_pow(rhs, SECP_P_PLUS_1_DIV_4, SECP_P)
+    if fp_sqr(y) != rhs {
+        return .None
+    }
+    let want_odd: bool = (v - 27u8) == 1u8
+    let is_odd: bool = (y.w0 & 1u64) != 0
+    let ry: blood_u256.U256 = if is_odd == want_odd { y } else { fp_sub(blood_u256.ZERO, y) }
+
+    let z: blood_u256.U256 = blood_u256.U256.from_be_bytes(msg_hash) ?? blood_u256.ZERO
+    let r_inv: blood_u256.U256 = fn_inv(r)
+    let u1: blood_u256.U256 = fn_mul(fn_neg(z), r_inv)
+    let u2: blood_u256.U256 = fn_mul(s, r_inv)
+
+    let g_pt: JacPoint = JacPoint { x: SECP_GX, y: SECP_GY, z: blood_u256.ONE, inf: false }
+    let r_pt: JacPoint = JacPoint { x: r, y: ry, z: blood_u256.ONE, inf: false }
+    let q_pt: JacPoint = dual_scalar_mul(u1, g_pt, u2, r_pt)
+    if q_pt.inf || q_pt.z.is_zero() {
+        return .None
+    }
+
+    let z_inv: blood_u256.U256 = fp_inv(q_pt.z)
+    let z_inv2: blood_u256.U256 = fp_sqr(z_inv)
+    let z_inv3: blood_u256.U256 = fp_mul(z_inv2, z_inv)
+    let qx: blood_u256.U256 = fp_mul(q_pt.x, z_inv2)
+    let qy: blood_u256.U256 = fp_mul(q_pt.y, z_inv3)
+
+    let pub_bytes: [u8; 64] = [0u8; 64]
+    let x_be: [u8; 32] = qx.to_be_bytes()
+    let y_be: [u8; 32] = qy.to_be_bytes()
+    for i in 0..32 {
+        pub_bytes[i] = x_be[i]
+        pub_bytes[32 + i] = y_be[i]
+    }
+    let digest: [u8; 32] = keccak256(pub_bytes)
+    let addr: [u8; 20] = [0u8; 20]
+    for i in 0..20 {
+        addr[i] = digest[12 + i]
+    }
+    .Some(addr)
+}

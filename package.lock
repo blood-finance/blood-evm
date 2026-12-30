@@ -1,0 +1,12 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "blood_eth_abi"
+      url: "https://github.com/blood-finance/blood-eth-abi"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "48dba26c6ce6c82517aa1d5cad4c77cfa0f56e98"
+      hash: "blake3:d250a60c71b1a724deb794835d6c440b632f39e557479866b0d2a5ff3134ed17"
+    }
+  ]
+}

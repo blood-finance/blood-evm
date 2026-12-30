@@ -1,0 +1,321 @@
+namespace blood_evm
+
+// Pure-Blood, zero-capability (`caps: []`) cryptographic primitives for EVM opcodes and precompiles:
+// - `keccak256`: Ethereum Keccak-256 (`0x01` domain padding, via `std.crypto.keccak256`)
+// - `sha256`: Precompile `0x02` (via `std.crypto.sha256`)
+// - `ripemd160`: Precompile `0x03` (pure Blood, verified against official RIPEMD-160 vectors)
+// - `blake2f_compress`: Precompile `0x09` (EIP-152 exact BLAKE2b `F` compression function)
+
+@inline
+pub fn keccak256(data: [u8]) -> [u8; 32] {
+    std.crypto.keccak256(data)
+}
+
+@inline
+pub fn sha256(data: [u8]) -> [u8; 32] {
+    std.crypto.sha256(data)
+}
+
+@inline
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    if n == 0u32 {
+        return x
+    }
+    (x << n) | (x >> (32u32 - n))
+}
+
+@inline
+priv fn rotr64(x: u64, n: u64) -> u64 {
+    if n == 0 {
+        return x
+    }
+    (x >> n) | (x << (64 - n))
+}
+
+@inline
+priv fn load_le32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8u32)
+        | (b[off + 2].to_u32() << 16u32)
+        | (b[off + 3].to_u32() << 24u32)
+}
+
+@inline
+priv fn load_le64(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1].to_u64() << 8)
+        | (b[off + 2].to_u64() << 16)
+        | (b[off + 3].to_u64() << 24)
+        | (b[off + 4].to_u64() << 32)
+        | (b[off + 5].to_u64() << 40)
+        | (b[off + 6].to_u64() << 48)
+        | (b[off + 7].to_u64() << 56)
+}
+
+@inline
+priv fn load_be32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1].to_u32() << 16u32)
+        | (b[off + 2].to_u32() << 8u32)
+        | b[off + 3].to_u32()
+}
+
+@inline
+priv fn store_le32_arr20(mut out: [u8; 20], off: u64, v: u32) {
+    out[off] = (v & 0xFFu32).to_u8()
+    out[off + 1] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@inline
+priv fn store_le64_arr64(mut out: [u8; 64], off: u64, v: u64) {
+    out[off] = (v & 0xFFu64).to_u8()
+    out[off + 1] = ((v >> 8) & 0xFFu64).to_u8()
+    out[off + 2] = ((v >> 16) & 0xFFu64).to_u8()
+    out[off + 3] = ((v >> 24) & 0xFFu64).to_u8()
+    out[off + 4] = ((v >> 32) & 0xFFu64).to_u8()
+    out[off + 5] = ((v >> 40) & 0xFFu64).to_u8()
+    out[off + 6] = ((v >> 48) & 0xFFu64).to_u8()
+    out[off + 7] = ((v >> 56) & 0xFFu64).to_u8()
+}
+
+@inline
+priv fn ripemd_f(j: u64, x: u32, y: u32, z: u32) -> u32 {
+    if j < 16 {
+        x ^ y ^ z
+    } else if j < 32 {
+        (x & y) | ((x ^ 0xFFFF_FFFFu32) & z)
+    } else if j < 48 {
+        (x | (y ^ 0xFFFF_FFFFu32)) ^ z
+    } else if j < 64 {
+        (x & z) | (y & (z ^ 0xFFFF_FFFFu32))
+    } else {
+        x ^ (y | (z ^ 0xFFFF_FFFFu32))
+    }
+}
+
+@inline
+priv fn ripemd_kl(j: u64) -> u32 {
+    if j < 16 {
+        0x0000_0000u32
+    } else if j < 32 {
+        0x5a82_7999u32
+    } else if j < 48 {
+        0x6ed9_eba1u32
+    } else if j < 64 {
+        0x8f1b_bcdcu32
+    } else {
+        0xa953_fd4eu32
+    }
+}
+
+@inline
+priv fn ripemd_kr(j: u64) -> u32 {
+    if j < 16 {
+        0x50a2_8be6u32
+    } else if j < 32 {
+        0x5c4d_d124u32
+    } else if j < 48 {
+        0x6d70_3ef3u32
+    } else if j < 64 {
+        0x7a6d_76e9u32
+    } else {
+        0x0000_0000u32
+    }
+}
+
+/// Computes the 20-byte RIPEMD-160 digest (Ethereum precompile `0x03`).
+pub fn ripemd160(data: [u8]) -> [u8; 20] {
+    let rl: [u64; 80] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9, 5, 2, 14, 11, 8,
+        3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12,
+        1, 9, 11, 10, 0, 8, 12, 4, 13, 3, 7, 15, 14, 5, 6, 2,
+        4, 0, 5, 9, 7, 12, 2, 10, 14, 1, 3, 8, 11, 6, 15, 13,
+    ]
+    let rr: [u64; 80] = [
+        5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12,
+        6, 11, 3, 7, 0, 13, 5, 10, 14, 15, 8, 12, 4, 9, 1, 2,
+        15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13,
+        8, 6, 4, 1, 3, 11, 15, 0, 5, 12, 2, 13, 9, 7, 10, 14,
+        12, 15, 10, 4, 1, 5, 8, 7, 6, 2, 13, 14, 0, 3, 9, 11,
+    ]
+    let sl: [u32; 80] = [
+        11u32, 14u32, 15u32, 12u32, 5u32, 8u32, 7u32, 9u32, 11u32, 13u32, 14u32, 15u32, 6u32, 7u32, 9u32, 8u32,
+        7u32, 6u32, 8u32, 13u32, 11u32, 9u32, 7u32, 15u32, 7u32, 12u32, 15u32, 9u32, 11u32, 7u32, 13u32, 12u32,
+        11u32, 13u32, 6u32, 7u32, 14u32, 9u32, 13u32, 15u32, 14u32, 8u32, 13u32, 6u32, 5u32, 12u32, 7u32, 5u32,
+        11u32, 12u32, 14u32, 15u32, 14u32, 15u32, 9u32, 8u32, 9u32, 14u32, 5u32, 6u32, 8u32, 6u32, 5u32, 12u32,
+        9u32, 15u32, 5u32, 11u32, 6u32, 8u32, 13u32, 12u32, 5u32, 12u32, 13u32, 14u32, 11u32, 8u32, 5u32, 6u32,
+    ]
+    let sr: [u32; 80] = [
+        8u32, 9u32, 9u32, 11u32, 13u32, 15u32, 15u32, 5u32, 7u32, 7u32, 8u32, 11u32, 14u32, 14u32, 12u32, 6u32,
+        9u32, 13u32, 15u32, 7u32, 12u32, 8u32, 9u32, 11u32, 7u32, 7u32, 12u32, 7u32, 6u32, 15u32, 13u32, 11u32,
+        9u32, 7u32, 15u32, 11u32, 8u32, 6u32, 6u32, 14u32, 12u32, 13u32, 5u32, 14u32, 13u32, 13u32, 7u32, 5u32,
+        15u32, 5u32, 8u32, 11u32, 14u32, 14u32, 6u32, 14u32, 6u32, 9u32, 12u32, 9u32, 12u32, 5u32, 15u32, 8u32,
+        8u32, 5u32, 12u32, 9u32, 12u32, 5u32, 14u32, 6u32, 8u32, 13u32, 6u32, 5u32, 15u32, 13u32, 11u32, 11u32,
+    ]
+
+    let msg: Vec<u8> = Vec.with_capacity<u8>(data.len() + 72)
+    msg.push_bytes(data)
+    msg.push(0x80u8)
+    while (msg.len() % 64) != 56 {
+        msg.push(0u8)
+    }
+    let bit_len: u64 = data.len().wrapping_mul(8)
+    for b in 0..8 {
+        msg.push(((bit_len >> (b * 8)) & 0xFFu64).to_u8())
+    }
+
+    let h0: u32 = 0x6745_2301u32
+    let h1: u32 = 0xefcd_ab89u32
+    let h2: u32 = 0x98ba_dcfeu32
+    let h3: u32 = 0x1032_5476u32
+    let h4: u32 = 0xc3d2_e1f0u32
+
+    let off: u64 = 0
+    let w: [u32; 16] = [0u32; 16]
+    let slice: [u8] = msg.view_of()
+    while off < slice.len() {
+        for wi in 0..16 {
+            w[wi] = load_le32(slice, off + wi * 4)
+        }
+
+        let al: u32 = h0
+        let bl: u32 = h1
+        let cl: u32 = h2
+        let dl: u32 = h3
+        let el: u32 = h4
+
+        let ar: u32 = h0
+        let br: u32 = h1
+        let cr: u32 = h2
+        let dr: u32 = h3
+        let er: u32 = h4
+
+        for j in 0..80 {
+            let tl: u32 = al
+                .wrapping_add(ripemd_f(j, bl, cl, dl))
+                .wrapping_add(w[rl[j]])
+                .wrapping_add(ripemd_kl(j))
+            let tl2: u32 = rotl32(tl, sl[j]).wrapping_add(el)
+            al = el
+            el = dl
+            dl = rotl32(cl, 10u32)
+            cl = bl
+            bl = tl2
+
+            let tr: u32 = ar
+                .wrapping_add(ripemd_f(79 - j, br, cr, dr))
+                .wrapping_add(w[rr[j]])
+                .wrapping_add(ripemd_kr(j))
+            let tr2: u32 = rotl32(tr, sr[j]).wrapping_add(er)
+            ar = er
+            er = dr
+            dr = rotl32(cr, 10u32)
+            cr = br
+            br = tr2
+        }
+
+        let t: u32 = h1.wrapping_add(cl).wrapping_add(dr)
+        h1 = h2.wrapping_add(dl).wrapping_add(er)
+        h2 = h3.wrapping_add(el).wrapping_add(ar)
+        h3 = h4.wrapping_add(al).wrapping_add(br)
+        h4 = h0.wrapping_add(bl).wrapping_add(cr)
+        h0 = t
+
+        off += 64
+    }
+
+    let out: [u8; 20] = [0u8; 20]
+    store_le32_arr20(mut out, 0, h0)
+    store_le32_arr20(mut out, 4, h1)
+    store_le32_arr20(mut out, 8, h2)
+    store_le32_arr20(mut out, 12, h3)
+    store_le32_arr20(mut out, 16, h4)
+    out
+}
+
+@inline
+priv fn blake2_g(mut v: [u64; 16], a: u64, b: u64, c: u64, d: u64, x: u64, y: u64) {
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x)
+    v[d] = rotr64(v[d] ^ v[a], 32)
+    v[c] = v[c].wrapping_add(v[d])
+    v[b] = rotr64(v[b] ^ v[c], 24)
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y)
+    v[d] = rotr64(v[d] ^ v[a], 16)
+    v[c] = v[c].wrapping_add(v[d])
+    v[b] = rotr64(v[b] ^ v[c], 63)
+}
+
+/// EIP-152 BLAKE2b F compression function precompile (`0x09`).
+/// Input MUST be exactly 213 bytes: rounds(4 BE) || h(64 LE) || m(128 LE) || t(16 LE) || f(1 byte: 0 or 1).
+pub fn blake2f_compress(input: [u8]) -> Option<[u8; 64]> {
+    if input.len() != 213 {
+        return .None
+    }
+    let f_byte: u8 = input[212]
+    if f_byte != 0u8 && f_byte != 1u8 {
+        return .None
+    }
+    let rounds: u64 = load_be32(input, 0).to_u64()
+
+    let h: [u64; 8] = [0u64; 8]
+    for i in 0..8 {
+        h[i] = load_le64(input, 4 + i * 8)
+    }
+    let m: [u64; 16] = [0u64; 16]
+    for mi in 0..16 {
+        m[mi] = load_le64(input, 68 + mi * 8)
+    }
+    let t0: u64 = load_le64(input, 196)
+    let t1: u64 = load_le64(input, 204)
+
+    let iv: [u64; 8] = [
+        0x6a09_e667_f3bc_c908u64, 0xbb67_ae85_84ca_a73bu64, 0x3c6e_f372_fe94_f82bu64, 0xa54f_f53a_5f1d_36f1u64,
+        0x510e_527f_ade6_82d1u64, 0x9b05_688c_2b3e_6c1fu64, 0x1f83_d9ab_fb41_bd6bu64, 0x5be0_cd19_137e_2179u64,
+    ]
+    let sigma: [u64; 160] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+        11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+        7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+        9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+        2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+        12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+        13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+        6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+        10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+    ]
+
+    let v: [u64; 16] = [0u64; 16]
+    for k in 0..8 {
+        v[k] = h[k]
+        v[k + 8] = iv[k]
+    }
+    v[12] = v[12] ^ t0
+    v[13] = v[13] ^ t1
+    if f_byte == 1u8 {
+        v[14] = v[14] ^ std.u64.MAX
+    }
+
+    let r: u64 = 0
+    while r < rounds {
+        let s: u64 = (r % 10) * 16
+        blake2_g(mut v, 0, 4, 8, 12, m[sigma[s + 0]], m[sigma[s + 1]])
+        blake2_g(mut v, 1, 5, 9, 13, m[sigma[s + 2]], m[sigma[s + 3]])
+        blake2_g(mut v, 2, 6, 10, 14, m[sigma[s + 4]], m[sigma[s + 5]])
+        blake2_g(mut v, 3, 7, 11, 15, m[sigma[s + 6]], m[sigma[s + 7]])
+        blake2_g(mut v, 0, 5, 10, 15, m[sigma[s + 8]], m[sigma[s + 9]])
+        blake2_g(mut v, 1, 6, 11, 12, m[sigma[s + 10]], m[sigma[s + 11]])
+        blake2_g(mut v, 2, 7, 8, 13, m[sigma[s + 12]], m[sigma[s + 13]])
+        blake2_g(mut v, 3, 4, 9, 14, m[sigma[s + 14]], m[sigma[s + 15]])
+        r += 1
+    }
+
+    let out: [u8; 64] = [0u8; 64]
+    for oi in 0..8 {
+        store_le64_arr64(mut out, oi * 8, h[oi] ^ v[oi] ^ v[oi + 8])
+    }
+    .Some(out)
+}

@@ -1,0 +1,663 @@
+namespace blood_evm_cli
+
+const CLI_DEFAULT_GAS: u64 = 30_000_000
+const CLI_MAX_GAS: u64 = 100_000_000
+const MAX_VECTOR_DIR_DEPTH: u64 = 8
+const MAX_VECTOR_JSON_BYTES: u64 = 2_097_152
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1)
+    buf.push_str(s)
+    buf.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(buf)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-evm: stdout write failed")
+        }
+    }
+}
+
+priv fn parse_hex_u256_lenient(s: str) -> blood_u256.U256 {
+    if s == "" || s == "0x" || s == "0X" {
+        return blood_u256.ZERO
+    }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        return blood_u256.U256.from_hex(s) ?? blood_u256.ZERO
+    }
+    blood_u256.U256.from_dec(s) ?? blood_u256.U256.from_hex(s) ?? blood_u256.ZERO
+}
+
+priv fn parse_hex_u64_lenient(s: str) -> u64 {
+    let v: blood_u256.U256 = parse_hex_u256_lenient(s)
+    blood_evm.u256_to_u64_opt(v) ?? std.u64.MAX
+}
+
+priv fn parse_address_lenient(s: str) -> blood_evm.Address {
+    let v: blood_u256.U256 = parse_hex_u256_lenient(s)
+    blood_evm.Address.from_u256(v)
+}
+
+priv fn parse_hex_bytes_lenient(s: str) -> Vec<u8> {
+    if s == "" || s == "0x" || s == "0X" {
+        return Vec.new<u8>()
+    }
+    let bytes: [u8] = s
+    let start: u64 = if bytes.len() >= 2 && bytes[0] == '0' && (bytes[1] == 'x' || bytes[1] == 'X') {
+        2
+    } else {
+        0
+    }
+    let rem: u64 = bytes.len() - start
+    if (rem % 2) == 0 {
+        return blood_evm.hex_decode(s) ?? Vec.new<u8>()
+    }
+    let padded: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem + 1)
+    padded.push_byte('0')
+    padded.push_bytes(bytes[start..bytes.len()])
+    let ps: str = padded.to_str() ?? ""
+    blood_evm.hex_decode(ps) ?? Vec.new<u8>()
+}
+
+priv fn json_field_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn parse_spec_strict(name: str) -> Option<blood_evm.SpecId> {
+    if name == "frontier" {
+        return .Some(blood_evm.SpecId.Frontier)
+    }
+    if name == "constantinople" {
+        return .Some(blood_evm.SpecId.Constantinople)
+    }
+    if name == "cancun" {
+        return .Some(blood_evm.SpecId.Cancun)
+    }
+    .None
+}
+
+priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: blood-evm run <hex-bytecode> [--calldata HEX] [--gas N] [--spec cancun|constantinople|frontier] [--trace]")
+        return 2u8
+    }
+    let code_hex: str = args[1]
+    if code_hex.starts_with("-") {
+        std.sys.Stdio.eprintln("blood-evm: expected hex bytecode as first argument, got flag '${code_hex}'")
+        return 2u8
+    }
+    let calldata_hex: str = ""
+    let gas_limit: u64 = CLI_DEFAULT_GAS
+    let spec: blood_evm.SpecId = blood_evm.SpecId.Cancun
+    let trace_on: bool = false
+
+    let i: u64 = 2
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--calldata" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("blood-evm: missing value for --calldata")
+                return 2u8
+            }
+            calldata_hex = args[i + 1]
+            i += 2
+        } else if arg == "--gas" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("blood-evm: missing value for --gas")
+                return 2u8
+            }
+            let parsed_gas: u64 = std.num.parse_u64(args[i + 1]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("blood-evm: invalid --gas value '${args[i + 1]}'")
+                    return 2u8
+                }
+            }
+            if parsed_gas == 0 || parsed_gas > CLI_MAX_GAS {
+                std.sys.Stdio.eprintln("blood-evm: --gas must be in 1..=${CLI_MAX_GAS}, got ${parsed_gas}")
+                return 2u8
+            }
+            gas_limit = parsed_gas
+            i += 2
+        } else if arg == "--spec" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("blood-evm: missing value for --spec")
+                return 2u8
+            }
+            match parse_spec_strict(args[i + 1]) {
+                .Some(s) => { spec = s }
+                .None => {
+                    std.sys.Stdio.eprintln("blood-evm: invalid --spec '${args[i + 1]}' (expected cancun, constantinople, or frontier)")
+                    return 2u8
+                }
+            }
+            i += 2
+        } else if arg == "--trace" {
+            trace_on = true
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("blood-evm: unknown flag '${arg}'")
+            return 2u8
+        }
+    }
+
+    let code: Vec<u8> = blood_evm.hex_decode(code_hex) catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-evm: invalid bytecode hex (${std.text.show(e)})")
+            return 2u8
+        }
+    }
+    let calldata: Vec<u8> = blood_evm.hex_decode(calldata_hex) catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-evm: invalid --calldata hex (${std.text.show(e)})")
+            return 2u8
+        }
+    }
+
+    let evm: blood_evm.Evm = blood_evm.Evm.new(spec)
+    evm.trace_enabled = trace_on
+    let caller: blood_evm.Address = blood_evm.Address.from_u64(1)
+    let target: blood_evm.Address = blood_evm.Address.from_u64(0x42)
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    let jd: Vec<u8> = blood_evm.analyze_jumpdests(code)
+    let frame: blood_evm.CallFrame = blood_evm.CallFrame {
+        address: target,
+        caller,
+        code_address: target,
+        origin: caller,
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: move calldata,
+        code: move code,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<blood_evm.B256>(),
+        gas_limit,
+        is_static: false,
+        depth: 0,
+    }
+    let res: blood_evm.ExecutionResult = evm.execute_frame(move frame)
+
+    if trace_on {
+        for ti in 0..res.trace.len() {
+            let st = res.trace[ti]
+            let top_str: str = match st.top {
+                .Some(v) => v.to_hex()
+                .None => "-"
+            }
+            write_line("TRACE pc=${st.pc} op=0x${blood_evm.hex_encode([st.opcode])} gas=${st.gas_remaining} depth=${st.depth} stack=${st.stack_depth} top=${top_str} mem=${st.mem_size}")
+        }
+    }
+
+    match res.outcome {
+        .Success { output, .. } => {
+            write_line("STATUS SUCCESS | gas_used=${res.gas_used} gas_remaining=${res.gas_remaining} logs=${res.logs.len()} out=${blood_evm.hex_encode_prefixed(output)}")
+            0u8
+        }
+        .Revert { output } => {
+            write_line("STATUS REVERT | gas_used=${res.gas_used} gas_remaining=${res.gas_remaining} out=${blood_evm.hex_encode_prefixed(output)}")
+            1u8
+        }
+        .Halt { reason } => {
+            write_line("STATUS HALT (${std.text.show(reason)}) | gas_used=${res.gas_used} gas_remaining=${res.gas_remaining}")
+            1u8
+        }
+    }
+}
+
+priv fn verify_single_vector_case(name: str, tc: std.json.Value) -> bool needs { std.sys.Stdio } {
+    let block: blood_evm.BlockEnv = blood_evm.BlockEnv.default()
+    if tc.get_view("env") is .Some(env_v) {
+        block.coinbase = parse_address_lenient(json_field_str(env_v, "currentCoinbase"))
+        block.prevrandao = parse_hex_u256_lenient(json_field_str(env_v, "currentDifficulty"))
+        block.gas_limit = parse_hex_u256_lenient(json_field_str(env_v, "currentGasLimit"))
+        block.number = parse_hex_u256_lenient(json_field_str(env_v, "currentNumber"))
+        block.timestamp = parse_hex_u256_lenient(json_field_str(env_v, "currentTimestamp"))
+    }
+
+    let state: blood_evm.WorldState = blood_evm.WorldState.new()
+    if tc.get_view("pre") is .Some(pre_v) {
+        match pre_v {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let addr: blood_evm.Address = parse_address_lenient(keys[i])
+                    let acc_v = values[i]
+                    let bal: blood_u256.U256 = parse_hex_u256_lenient(json_field_str(acc_v, "balance"))
+                    let nonce: u64 = parse_hex_u64_lenient(json_field_str(acc_v, "nonce"))
+                    let code: Vec<u8> = parse_hex_bytes_lenient(json_field_str(acc_v, "code"))
+                    state.set_account(addr, bal, nonce, code)
+                    if acc_v.get_view("storage") is .Some(st_v) {
+                        match st_v {
+                            .Object { keys: skeys, values: svals } => {
+                                for si in 0..skeys.len() {
+                                    let slot: blood_u256.U256 = parse_hex_u256_lenient(skeys[si])
+                                    let val_str: str = svals[si].as_str() ?? "0x0"
+                                    let val: blood_u256.U256 = parse_hex_u256_lenient(val_str)
+                                    state.set_storage(addr, slot, val)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let exec_addr: blood_evm.Address = blood_evm.ZERO_ADDRESS
+    let exec_caller: blood_evm.Address = blood_evm.ZERO_ADDRESS
+    let exec_origin: blood_evm.Address = blood_evm.ZERO_ADDRESS
+    let exec_value: blood_u256.U256 = blood_u256.ZERO
+    let exec_gas: u64 = 0
+    let exec_gas_price: blood_u256.U256 = blood_u256.ZERO
+    let exec_code: Vec<u8> = Vec.new<u8>()
+    let exec_data: Vec<u8> = Vec.new<u8>()
+    if tc.get_view("exec") is .Some(ex_v) {
+        exec_addr = parse_address_lenient(json_field_str(ex_v, "address"))
+        exec_caller = parse_address_lenient(json_field_str(ex_v, "caller"))
+        exec_origin = parse_address_lenient(json_field_str(ex_v, "origin"))
+        exec_value = parse_hex_u256_lenient(json_field_str(ex_v, "value"))
+        exec_gas = parse_hex_u64_lenient(json_field_str(ex_v, "gas"))
+        exec_gas_price = parse_hex_u256_lenient(json_field_str(ex_v, "gasPrice"))
+        exec_code = parse_hex_bytes_lenient(json_field_str(ex_v, "code"))
+        exec_data = parse_hex_bytes_lenient(json_field_str(ex_v, "data"))
+    }
+
+    let evm: blood_evm.Evm = blood_evm.Evm.with_env(blood_evm.SpecId.Frontier, move block, move state)
+    let jd: Vec<u8> = blood_evm.analyze_jumpdests(exec_code)
+    let frame: blood_evm.CallFrame = blood_evm.CallFrame {
+        address: exec_addr,
+        caller: exec_caller,
+        code_address: exec_addr,
+        origin: exec_origin,
+        value: exec_value,
+        gas_price: exec_gas_price,
+        calldata: move exec_data,
+        code: move exec_code,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<blood_evm.B256>(),
+        gas_limit: exec_gas,
+        is_static: false,
+        depth: 0,
+    }
+    let res: blood_evm.ExecutionResult = evm.execute_frame(move frame)
+
+    let has_post: bool = tc.get_view("post").is_some()
+    if !has_post {
+        // VMTests omit `post` when execution is expected to fail (OOG / invalid jump / stack error).
+        match res.outcome {
+            .Success { .. } => {
+                write_line("FAIL ${name}: expected halt/OOG (no post), but succeeded with gas_rem=${res.gas_remaining}")
+                return false
+            }
+            _ => {
+                return true
+            }
+        }
+    }
+
+    // Must have succeeded!
+    let out_bytes: Vec<u8> = match res.outcome {
+        .Success { output, .. } => {
+            let copy: Vec<u8> = Vec.with_capacity<u8>(output.len())
+            copy.push_bytes(output)
+            copy
+        }
+        .Revert { .. } => {
+            write_line("FAIL ${name}: unexpected REVERT")
+            return false
+        }
+        .Halt { reason } => {
+            write_line("FAIL ${name}: unexpected HALT (${std.text.show(reason)})")
+            return false
+        }
+    }
+
+    // Check remaining gas
+    if tc.get_view("gas") is .Some(g_v) {
+        let want_gas: u64 = parse_hex_u64_lenient(g_v.as_str() ?? "0x0")
+        if res.gas_remaining != want_gas {
+            write_line("FAIL ${name}: gas_remaining got=${res.gas_remaining} want=${want_gas} (exec_gas=${exec_gas})")
+            return false
+        }
+    }
+
+    // Check output bytes
+    if tc.get_view("out") is .Some(o_v) {
+        let want_out: Vec<u8> = parse_hex_bytes_lenient(o_v.as_str() ?? "0x")
+        if out_bytes != want_out {
+            write_line("FAIL ${name}: output mismatch got=${blood_evm.hex_encode_prefixed(out_bytes)} want=${blood_evm.hex_encode_prefixed(want_out)}")
+            return false
+        }
+    }
+
+    // Check RLP-Keccak logs hash
+    if tc.get_view("logs") is .Some(l_v) {
+        let want_logs_hex: str = l_v.as_str() ?? ""
+        let got_logs_hash: [u8; 32] = blood_evm.compute_logs_hash(res.logs)
+        let got_logs_hex: str = blood_evm.hex_encode_prefixed(got_logs_hash)
+        if got_logs_hex != want_logs_hex {
+            write_line("FAIL ${name}: logs hash got=${got_logs_hex} want=${want_logs_hex}")
+            return false
+        }
+    }
+
+    // Check post balance, nonce, code, and storage for every account in `post`.
+    if tc.get_view("post") is .Some(post_v) {
+        match post_v {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let addr: blood_evm.Address = parse_address_lenient(keys[i])
+                    let acc_v = values[i]
+                    if acc_v.get_view("balance") is .Some(bv) {
+                        let want_bal: blood_u256.U256 = parse_hex_u256_lenient(bv.as_str() ?? "0x0")
+                        let got_bal: blood_u256.U256 = evm.state.balance_of(addr)
+                        if got_bal != want_bal {
+                            write_line("FAIL ${name}: balance[${addr.to_hex()}] got=${got_bal.to_hex()} want=${want_bal.to_hex()}")
+                            return false
+                        }
+                    }
+                    if acc_v.get_view("nonce") is .Some(nv) {
+                        let want_nonce: u64 = parse_hex_u64_lenient(nv.as_str() ?? "0x0")
+                        let got_nonce: u64 = evm.state.nonce_of(addr)
+                        if got_nonce != want_nonce {
+                            write_line("FAIL ${name}: nonce[${addr.to_hex()}] got=${got_nonce} want=${want_nonce}")
+                            return false
+                        }
+                    }
+                    if acc_v.get_view("code") is .Some(cv) {
+                        let want_code: Vec<u8> = parse_hex_bytes_lenient(cv.as_str() ?? "0x")
+                        let got_code: Vec<u8> = evm.state.copy_code(addr)
+                        if got_code != want_code {
+                            write_line("FAIL ${name}: code[${addr.to_hex()}] mismatch")
+                            return false
+                        }
+                    }
+                    let expected_slots: Map<blood_u256.U256, blood_u256.U256> = Map.new<blood_u256.U256, blood_u256.U256>()
+                    if acc_v.get_view("storage") is .Some(st_v) {
+                        match st_v {
+                            .Object { keys: skeys, values: svals } => {
+                                for si in 0..skeys.len() {
+                                    let slot: blood_u256.U256 = parse_hex_u256_lenient(skeys[si])
+                                    let want_val: blood_u256.U256 = parse_hex_u256_lenient(svals[si].as_str() ?? "0x0")
+                                    let got_val: blood_u256.U256 = evm.state.sload(addr, slot)
+                                    if got_val != want_val {
+                                        write_line("FAIL ${name}: storage[${slot.to_hex()}] got=${got_val.to_hex()} want=${want_val.to_hex()}")
+                                        return false
+                                    }
+                                    expected_slots.insert(slot, want_val)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Also check no unexpected non-zero slots were left behind for `addr`.
+                    let all_keys: [blood_evm.StorageKey] = evm.state.storage.keys_view()
+                    for ki in 0..all_keys.len() {
+                        if all_keys[ki].address == addr {
+                            let s_val: blood_u256.U256 = evm.state.sload(addr, all_keys[ki].slot)
+                            if !s_val.is_zero() && !expected_slots.contains(all_keys[ki].slot) {
+                                write_line("FAIL ${name}: unexpected non-zero storage[${all_keys[ki].slot.to_hex()}]=${s_val.to_hex()}")
+                                return false
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    true
+}
+
+priv fn collect_json_files(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > MAX_VECTOR_DIR_DEPTH {
+        return
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => { return }
+    }
+    let dir_names: Vec<str> = Vec.new<str>()
+    let file_names: Vec<str> = Vec.new<str>()
+    for i in 0..entries.len() {
+        let name: str = entries[i].name
+        if name.starts_with(".") {
+            continue
+        }
+        match entries[i].kind {
+            .Dir => { dir_names.push(name.clone()) }
+            .File => {
+                if name.ends_with(".json") {
+                    file_names.push(name.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    file_names.sort()
+    for i in 0..file_names.len() {
+        out.push(std.path.join(dir, file_names[i]))
+    }
+    dir_names.sort()
+    for i in 0..dir_names.len() {
+        collect_json_files(std.path.join(dir, dir_names[i]), depth + 1, mut out)
+    }
+}
+
+priv fn cmd_verify_vectors(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let files: Vec<str> = Vec.new<str>()
+    collect_json_files(dir, 0, mut files)
+    let passed: u64 = 0
+    let total: u64 = 0
+    for fi in 0..files.len() {
+        let path: str = files[fi]
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                write_line("FAIL stat ${path}")
+                total += 1
+                continue
+            }
+        }
+        if st.len > MAX_VECTOR_JSON_BYTES {
+            write_line("FAIL ${path}: size ${st.len} exceeds ${MAX_VECTOR_JSON_BYTES} byte limit")
+            total += 1
+            continue
+        }
+        let text: str = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                write_line("FAIL reading ${path}")
+                total += 1
+                continue
+            }
+        }
+        let doc: std.json.Value = try {
+            std.json.Value.parse(text)?
+        } catch {
+            std.json.Bad { .. } => {
+                write_line("FAIL parsing JSON ${path}")
+                total += 1
+                continue
+            }
+        }
+        match doc {
+            .Object { keys, values } => {
+                for ci in 0..keys.len() {
+                    total += 1
+                    if verify_single_vector_case(keys[ci], values[ci]) {
+                        passed += 1
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    write_line("${passed} / ${total} official Ethereum VMTests PASSED")
+    if total == 0 || passed != total {
+        return 1u8
+    }
+    0u8
+}
+
+priv fn run_one_bench(
+    name: str,
+    code_hex: str,
+    callee_opt: Option<(blood_evm.Address, str)>,
+    iters: u64,
+) needs { std.sys.Stdio } {
+    let code: Vec<u8> = parse_hex_bytes_lenient(code_hex)
+    let callee_bytes: Vec<u8> = match callee_opt {
+        .Some((_, ch)) => parse_hex_bytes_lenient(ch)
+        .None => Vec.new<u8>()
+    }
+    let caller: blood_evm.Address = blood_evm.Address.from_u64(1)
+    let target: blood_evm.Address = blood_evm.Address.from_u64(0x42)
+
+    // Pre-load accounts + pre-analyze JUMPDESTs ONCE outside the timed loop
+    // (symmetric to `revm`'s hoisted `Evm::builder().with_spec_id(CANCUN).with_db(db).build()` + `evm.transact()`).
+    let evm: blood_evm.Evm = blood_evm.Evm.new(blood_evm.SpecId.Cancun)
+    evm.state.set_account(caller, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    if callee_opt is .Some((caddr, _)) {
+        evm.state.set_account(caddr, blood_u256.ZERO, 0, callee_bytes)
+    }
+
+    let last_tx_gas: u64 = 0
+    let last_out: Vec<u8> = Vec.new<u8>()
+
+    // Warmup
+    for _ in 0..10 {
+        let tx: blood_evm.TxEnv = blood_evm.TxEnv {
+            origin: caller,
+            caller,
+            to: .Some(target),
+            value: blood_u256.ZERO,
+            data: Vec.new<u8>(),
+            gas_limit: 30_000_000,
+            gas_price: blood_u256.ZERO,
+            nonce: 0,
+            access_list: Vec.new<blood_evm.AccessListItem>(),
+            blob_hashes: Vec.new<blood_evm.B256>(),
+        }
+        let res: blood_evm.ExecutionResult = evm.transact_readonly(move tx)
+        last_tx_gas = res.gas_used
+        match res.outcome {
+            .Success { output, .. } => {
+                last_out = Vec.with_capacity<u8>(output.len())
+                last_out.push_bytes(output)
+            }
+            _ => {}
+        }
+    }
+
+    let samples: Vec<u64> = Vec.with_capacity<u64>(9)
+    let sink: u64 = 0
+    for _ in 0..9 {
+        let t0: u64 = std.perf.now_ns()
+        for _ in 0..iters {
+            let tx: blood_evm.TxEnv = blood_evm.TxEnv {
+                origin: caller,
+                caller,
+                to: .Some(target),
+                value: blood_u256.ZERO,
+                data: Vec.new<u8>(),
+                gas_limit: 30_000_000,
+                gas_price: blood_u256.ZERO,
+                nonce: 0,
+                access_list: Vec.new<blood_evm.AccessListItem>(),
+                blob_hashes: Vec.new<blood_evm.B256>(),
+            }
+            let res: blood_evm.ExecutionResult = evm.transact_readonly(move tx)
+            sink = sink.wrapping_add(res.gas_used)
+        }
+        let elapsed: u64 = std.perf.now_ns() - t0
+        samples.push(elapsed / iters)
+    }
+    let _bb = sink.black_box()
+    samples.sort()
+    let med: u64 = samples[samples.len() / 2]
+    let exec_gas: u64 = if last_tx_gas >= 21000 { last_tx_gas - 21000 } else { last_tx_gas }
+    write_line("BENCH ${name} ${med} ns | tx_gas=${last_tx_gas} exec_gas=${exec_gas} out=${blood_evm.hex_encode_prefixed(last_out)}")
+}
+
+priv fn cmd_bench() -> u8 needs { std.sys.Stdio } {
+    run_one_bench(
+        "fib_100",
+        "6000600160645b80156018576001900391810190916006565b505060005260206000f3",
+        .None,
+        2000,
+    )
+    run_one_bench(
+        "mulmod_64",
+        "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff436f123456789abcdef123456789abcdef13600760405b8015605257600190039083838209905083600182089050906036565b5060005260206000f3",
+        .None,
+        2000,
+    )
+    run_one_bench(
+        "keccak_32x64b",
+        "602a600052609960205260205b8015602757600190036040600020806000528118602052600c565b5060206000f3",
+        .None,
+        1000,
+    )
+    run_one_bench(
+        "cancun_storage_mcopy",
+        "60185b8015602c5760019003806003168054815c01820160010180825580825d5f5260205f60205e506002565b5060206020f3",
+        .None,
+        1000,
+    )
+    run_one_bench(
+        "nested_call_16x",
+        "60105b8015602157805f526020602060205f5f609961c350f150600190036002565b5060206020f3",
+        .Some((blood_evm.Address.from_u64(0x99), "5f355f5401805f555f5260ee60205fa160205ff3")),
+        1000,
+    )
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args: Vec<str> = std.os.args()
+    if args.len() < 1 {
+        write_line("blood-evm 0.1.0 — Pure-Blood Cancun EVM")
+        write_line("commands:")
+        write_line("  blood-evm version")
+        write_line("  blood-evm run <hex-bytecode> [--calldata HEX] [--gas N] [--spec cancun|constantinople|frontier] [--trace]")
+        write_line("  blood-evm verify-vectors <vectors-dir>")
+        write_line("  blood-evm bench")
+        return 0u8
+    }
+    let cmd: str = args[0]
+    if cmd == "version" {
+        write_line("blood-evm 0.1.0 (Cancun/Constantinople/Frontier, core caps: [])")
+        return 0u8
+    }
+    if cmd == "run" {
+        return cmd_run(args)
+    }
+    if cmd == "verify-vectors" {
+        if args.len() > 2 {
+            std.sys.Stdio.eprintln("usage: blood-evm verify-vectors [vectors-dir]")
+            return 2u8
+        }
+        let dir: str = if args.len() == 2 { args[1] } else { "vectors" }
+        return cmd_verify_vectors(dir)
+    }
+    if cmd == "bench" {
+        if args.len() > 1 {
+            std.sys.Stdio.eprintln("usage: blood-evm bench")
+            return 2u8
+        }
+        return cmd_bench()
+    }
+    std.sys.Stdio.eprintln("blood-evm: unknown command '${cmd}'")
+    2u8
+}

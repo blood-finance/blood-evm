@@ -1,0 +1,644 @@
+namespace blood_evm
+
+/// Storage slot key `(address, slot)` for persistent storage, tx-original snapshots,
+/// transient storage (EIP-1153), and EIP-2929 warm storage tracking.
+@derive(Copy, Eq, Hash)
+pub struct StorageKey {
+    pub address: Address
+    pub slot: blood_u256.U256
+}
+
+/// Account state stored in `WorldState`'s flat arena.
+pub struct Account {
+    pub address: Address
+    pub balance: blood_u256.U256
+    pub nonce: u64
+    pub code: Vec<u8>
+    pub code_hash: B256
+    pub jumpdests: Vec<u8>
+    pub created_in_tx: bool
+    pub exists: bool
+}
+
+/// Computes the `JUMPDEST` validity table (`1` = valid `JUMPDEST`, `0` = invalid or PUSH immediate).
+pub fn analyze_jumpdests(code: [u8]) -> Vec<u8> {
+    let n: u64 = code.len()
+    let map: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let pc: u64 = 0
+    while pc < n {
+        let op: u8 = code[pc]
+        if op == 0x5Bu8 {
+            map[pc] = 1u8
+            pc += 1
+        } else if op >= 0x60u8 && op <= 0x7Fu8 {
+            let push_bytes: u64 = (op - 0x5Fu8).to_u64()
+            pc += 1 + push_bytes
+        } else {
+            pc += 1
+        }
+    }
+    map
+}
+
+pub fn Account.empty(address: Address) -> Account {
+    Account {
+        address,
+        balance: blood_u256.ZERO,
+        nonce: 0,
+        code: Vec.new<u8>(),
+        code_hash: EMPTY_CODE_HASH,
+        jumpdests: Vec.new<u8>(),
+        created_in_tx: false,
+        exists: false,
+    }
+}
+
+pub fn Account.with_code(address: Address, balance: blood_u256.U256, nonce: u64, code: [u8]) -> Account {
+    let code_vec: Vec<u8> = Vec.with_capacity<u8>(code.len())
+    code_vec.push_bytes(code)
+    let code_hash: B256 = if code.len() == 0 {
+        EMPTY_CODE_HASH
+    } else {
+        B256.from_bytes32(keccak256(code))
+    }
+    let jumpdests: Vec<u8> = analyze_jumpdests(code)
+    Account {
+        address,
+        balance,
+        nonce,
+        code: move code_vec,
+        code_hash,
+        jumpdests: move jumpdests,
+        created_in_tx: false,
+        exists: true,
+    }
+}
+
+/// Reversible state mutation recorded in the transactional journal.
+pub enum JournalEntry {
+    AccountExistence { idx: u64, prev_exists: bool, prev_created: bool },
+    BalanceChange { idx: u64, prev: blood_u256.U256 },
+    NonceChange { idx: u64, prev: u64 },
+    CodeChange { idx: u64, prev_code: Vec<u8>, prev_hash: B256, prev_jumpdests: Vec<u8> },
+    StorageChange { key: StorageKey, prev: blood_u256.U256, had_key: bool },
+    TransientChange { key: StorageKey, prev: blood_u256.U256, had_key: bool },
+    WarmAddressAdded { address: Address },
+    WarmStorageAdded { key: StorageKey },
+    SelfDestructAdded { address: Address },
+    TouchedAdded { address: Address },
+}
+
+/// Opaque snapshot handle for nested frame rollback (`REVERT` / exceptional halt).
+@derive(Copy, Eq)
+pub struct Checkpoint {
+    pub journal_len: u64
+    pub logs_len: u64
+    pub refund: i64
+}
+
+/// Complete mutable EVM world state with flat storage, EIP-2929 warm tracking,
+/// EIP-1153 transient storage, EIP-6780 selfdestruct set, and transactional rollback journal.
+pub struct WorldState {
+    pub accounts: Vec<Account>
+    pub account_index: Map<Address, u64>
+    pub storage: Map<StorageKey, blood_u256.U256>
+    pub tx_original_storage: Map<StorageKey, blood_u256.U256>
+    pub transient: Map<StorageKey, blood_u256.U256>
+    pub warm_addresses: Set<Address>
+    pub warm_storage: Set<StorageKey>
+    pub selfdestructs: Set<Address>
+    pub touched_accounts: Set<Address>
+    pub journal: Vec<JournalEntry>
+    pub logs: Vec<Log>
+    pub refund: i64
+}
+
+pub fn WorldState.new() -> WorldState {
+    WorldState {
+        accounts: Vec.new<Account>(),
+        account_index: Map.new<Address, u64>(),
+        storage: Map.new<StorageKey, blood_u256.U256>(),
+        tx_original_storage: Map.new<StorageKey, blood_u256.U256>(),
+        transient: Map.new<StorageKey, blood_u256.U256>(),
+        warm_addresses: Set.new<Address>(),
+        warm_storage: Set.new<StorageKey>(),
+        selfdestructs: Set.new<Address>(),
+        touched_accounts: Set.new<Address>(),
+        journal: Vec.new<JournalEntry>(),
+        logs: Vec.new<Log>(),
+        refund: 0i64,
+    }
+}
+
+/// Ensures an arena slot exists for `address` (with `exists = false` if new) and returns its index.
+pub fn WorldState.ensure_slot(mut state: WorldState, address: Address) -> u64 {
+    if state.account_index.get_view(address) is .Some(idx_v) {
+        return idx_v
+    }
+    let idx: u64 = state.accounts.len()
+    state.accounts.push(Account.empty(address))
+    state.account_index.insert(address, idx)
+    idx
+}
+
+/// Sets or replaces an account directly (for pre-state setup outside a transaction).
+pub fn WorldState.set_account(
+    mut state: WorldState,
+    address: Address,
+    balance: blood_u256.U256,
+    nonce: u64,
+    code: [u8],
+) {
+    let idx: u64 = state.ensure_slot(address)
+    let acc: Account = Account.with_code(address, balance, nonce, code)
+    state.accounts[idx] = move acc
+}
+
+/// Sets a persistent storage slot directly (for pre-state setup outside a transaction).
+pub fn WorldState.set_storage(
+    mut state: WorldState,
+    address: Address,
+    slot: blood_u256.U256,
+    value: blood_u256.U256,
+) {
+    let _idx = state.ensure_slot(address)
+    let key: StorageKey = StorageKey { address, slot }
+    if value.is_zero() {
+        let _old = state.storage.remove(key)
+    } else {
+        state.storage.insert(key, value)
+    }
+}
+
+/// Reads an account's balance (`ZERO` if absent).
+@inline
+pub fn WorldState.balance_of(state: WorldState, address: Address) -> blood_u256.U256 {
+    if state.account_index.get_view(address) is .Some(idx) {
+        return state.accounts[idx].balance
+    }
+    blood_u256.ZERO
+}
+
+/// Reads an account's nonce (`0` if absent).
+@inline
+pub fn WorldState.nonce_of(state: WorldState, address: Address) -> u64 {
+    if state.account_index.get_view(address) is .Some(idx) {
+        return state.accounts[idx].nonce
+    }
+    0
+}
+
+/// Returns the byte length of an account's deployed code (`0` if absent).
+@inline
+pub fn WorldState.code_len(state: WorldState, address: Address) -> u64 {
+    if state.account_index.get_view(address) is .Some(idx) {
+        return state.accounts[idx].code.len()
+    }
+    0
+}
+
+/// Returns `EXTCODEHASH` per EIP-1052: `ZERO` for non-existent/empty accounts, else `keccak256(code)`.
+pub fn WorldState.code_hash_of(state: WorldState, address: Address) -> blood_u256.U256 {
+    if state.account_index.get_view(address) is .Some(idx) {
+        let acc = state.accounts[idx]
+        if !acc.exists || (acc.nonce == 0 && acc.balance.is_zero() && acc.code.is_empty()) {
+            return blood_u256.ZERO
+        }
+        return acc.code_hash.value
+    }
+    blood_u256.ZERO
+}
+
+/// Returns `true` if `address` is non-existent or EIP-161 empty (`nonce == 0 && balance == 0 && code.is_empty()`).
+pub fn WorldState.is_empty_account(state: WorldState, address: Address) -> bool {
+    if state.account_index.get_view(address) is .Some(idx) {
+        let acc = state.accounts[idx]
+        return !acc.exists || (acc.nonce == 0 && acc.balance.is_zero() && acc.code.is_empty())
+    }
+    true
+}
+
+/// Returns `true` if `address` has collision-preventing state per EIP-684 + EIP-7610
+/// (`nonce != 0 || !code.is_empty()` or any non-zero persistent storage slot).
+pub fn WorldState.has_create_collision(state: WorldState, address: Address) -> bool {
+    if state.account_index.get_view(address) is .Some(idx) {
+        let acc = state.accounts[idx]
+        if acc.nonce != 0 || !acc.code.is_empty() {
+            return true
+        }
+    }
+    let keys: [StorageKey] = state.storage.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].address == address {
+            if state.storage.get_view(keys[i]) is .Some(v) {
+                if !v.is_zero() {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Copies an account's code bytes into a fresh `Vec<u8>`.
+pub fn WorldState.copy_code(state: WorldState, address: Address) -> Vec<u8> {
+    if state.account_index.get_view(address) is .Some(idx) {
+        let out: Vec<u8> = Vec.with_capacity<u8>(state.accounts[idx].code.len())
+        out.push_bytes(state.accounts[idx].code)
+        return out
+    }
+    Vec.new<u8>()
+}
+
+/// Reads a persistent storage slot (`ZERO` if unset).
+@inline
+pub fn WorldState.sload(state: WorldState, address: Address, slot: blood_u256.U256) -> blood_u256.U256 {
+    let key: StorageKey = StorageKey { address, slot }
+    if state.storage.get_view(key) is .Some(v) {
+        return blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 }
+    }
+    blood_u256.ZERO
+}
+
+/// Returns the tx-start original value of `(address, slot)` for EIP-2200/3529 gas calculation.
+@inline
+pub fn WorldState.original_storage(state: WorldState, address: Address, slot: blood_u256.U256) -> blood_u256.U256 {
+    let key: StorageKey = StorageKey { address, slot }
+    if state.tx_original_storage.get_view(key) is .Some(orig) {
+        return blood_u256.U256 { w0: orig.w0, w1: orig.w1, w2: orig.w2, w3: orig.w3 }
+    }
+    state.sload(address, slot)
+}
+
+/// Journaled persistent storage write. Snapshots tx-original value on first write in a tx.
+pub fn WorldState.sstore(
+    mut state: WorldState,
+    address: Address,
+    slot: blood_u256.U256,
+    new_val: blood_u256.U256,
+) {
+    let key: StorageKey = StorageKey { address, slot }
+    let had_key: bool = state.storage.contains(key)
+    let cur: blood_u256.U256 = if state.storage.get_view(key) is .Some(v) {
+        blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 }
+    } else {
+        blood_u256.ZERO
+    }
+    if !state.tx_original_storage.contains(key) {
+        state.tx_original_storage.insert(key, cur)
+    }
+    if cur == new_val && had_key == (!new_val.is_zero()) {
+        return
+    }
+    state.journal.push(JournalEntry.StorageChange { key, prev: cur, had_key })
+    if new_val.is_zero() {
+        let _old = state.storage.remove(key)
+    } else {
+        state.storage.insert(key, new_val)
+    }
+}
+
+/// Reads a transient storage slot (EIP-1153).
+@inline
+pub fn WorldState.tload(state: WorldState, address: Address, slot: blood_u256.U256) -> blood_u256.U256 {
+    let key: StorageKey = StorageKey { address, slot }
+    if state.transient.get_view(key) is .Some(v) {
+        return blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 }
+    }
+    blood_u256.ZERO
+}
+
+/// Journaled transient storage write (EIP-1153). Reverted if the enclosing frame reverts.
+pub fn WorldState.tstore(
+    mut state: WorldState,
+    address: Address,
+    slot: blood_u256.U256,
+    new_val: blood_u256.U256,
+) {
+    let key: StorageKey = StorageKey { address, slot }
+    let had_key: bool = state.transient.contains(key)
+    let cur: blood_u256.U256 = if state.transient.get_view(key) is .Some(v) {
+        blood_u256.U256 { w0: v.w0, w1: v.w1, w2: v.w2, w3: v.w3 }
+    } else {
+        blood_u256.ZERO
+    }
+    state.journal.push(JournalEntry.TransientChange { key, prev: cur, had_key })
+    if new_val.is_zero() {
+        let _old = state.transient.remove(key)
+    } else {
+        state.transient.insert(key, new_val)
+    }
+}
+
+/// Marks `address` warm under EIP-2929. Returns `true` if it was ALREADY warm.
+pub fn WorldState.warm_address(mut state: WorldState, address: Address) -> bool {
+    if state.warm_addresses.contains(address) {
+        return true
+    }
+    let _inserted = state.warm_addresses.insert(address)
+    state.journal.push(JournalEntry.WarmAddressAdded { address })
+    false
+}
+
+/// Marks `(address, slot)` warm under EIP-2929. Returns `true` if it was ALREADY warm.
+pub fn WorldState.warm_storage_slot(
+    mut state: WorldState,
+    address: Address,
+    slot: blood_u256.U256,
+) -> bool {
+    let key: StorageKey = StorageKey { address, slot }
+    if state.warm_storage.contains(key) {
+        return true
+    }
+    let _inserted = state.warm_storage.insert(key)
+    state.journal.push(JournalEntry.WarmStorageAdded { key })
+    false
+}
+
+/// Marks an account as existing (and optionally created in the current tx for EIP-6780)
+/// and tracks it in `touched_accounts` for EIP-161 empty-account pruning at `finalize_tx`.
+pub fn WorldState.touch_account(mut state: WorldState, address: Address, created_in_tx: bool) -> u64 {
+    let idx: u64 = state.ensure_slot(address)
+    if !state.touched_accounts.contains(address) {
+        let _ins = state.touched_accounts.insert(address)
+        state.journal.push(JournalEntry.TouchedAdded { address })
+    }
+    let prev_exists: bool = state.accounts[idx].exists
+    let prev_created: bool = state.accounts[idx].created_in_tx
+    if !prev_exists || (created_in_tx && !prev_created) {
+        state.journal.push(JournalEntry.AccountExistence { idx, prev_exists, prev_created })
+        state.accounts[idx].exists = true
+        if created_in_tx {
+            state.accounts[idx].created_in_tx = true
+        }
+    }
+    idx
+}
+
+/// Journaled balance transfer from `from` to `to`. Returns `false` if `from` lacks balance.
+pub fn WorldState.transfer(
+    mut state: WorldState,
+    from: Address,
+    to: Address,
+    value: blood_u256.U256,
+) -> bool {
+    if value.is_zero() {
+        let _idx = state.touch_account(to, false)
+        return true
+    }
+    let from_bal: blood_u256.U256 = state.balance_of(from)
+    if blood_u256.lt(from_bal, value) {
+        return false
+    }
+    if from == to {
+        return true
+    }
+    let from_idx: u64 = state.ensure_slot(from)
+    state.journal.push(JournalEntry.BalanceChange { idx: from_idx, prev: from_bal })
+    state.accounts[from_idx].balance = blood_u256.wrapping_sub(from_bal, value)
+
+    let to_idx: u64 = state.touch_account(to, false)
+    let to_bal: blood_u256.U256 = state.accounts[to_idx].balance
+    state.journal.push(JournalEntry.BalanceChange { idx: to_idx, prev: to_bal })
+    state.accounts[to_idx].balance = blood_u256.wrapping_add(to_bal, value)
+    true
+}
+
+/// Journaled balance credit (used for coinbase fees, gas refunds, or balance adjustment).
+pub fn WorldState.add_balance(mut state: WorldState, address: Address, amount: blood_u256.U256) {
+    if amount.is_zero() {
+        return
+    }
+    let idx: u64 = state.touch_account(address, false)
+    let prev: blood_u256.U256 = state.accounts[idx].balance
+    state.journal.push(JournalEntry.BalanceChange { idx, prev })
+    state.accounts[idx].balance = blood_u256.wrapping_add(prev, amount)
+}
+
+/// Journaled balance debit (used for upfront transaction gas deduction).
+pub fn WorldState.sub_balance(mut state: WorldState, address: Address, amount: blood_u256.U256) {
+    if amount.is_zero() {
+        return
+    }
+    let idx: u64 = state.touch_account(address, false)
+    let prev: blood_u256.U256 = state.accounts[idx].balance
+    state.journal.push(JournalEntry.BalanceChange { idx, prev })
+    state.accounts[idx].balance = blood_u256.wrapping_sub(prev, amount)
+}
+
+/// Journaled balance zeroing (used by `SELFDESTRUCT` when beneficiary == self in EIP-6780 created-in-tx or pre-Cancun).
+pub fn WorldState.zero_balance(mut state: WorldState, address: Address) {
+    let idx: u64 = state.ensure_slot(address)
+    let prev: blood_u256.U256 = state.accounts[idx].balance
+    if !prev.is_zero() {
+        state.journal.push(JournalEntry.BalanceChange { idx, prev })
+        state.accounts[idx].balance = blood_u256.ZERO
+    }
+}
+
+/// Journaled nonce increment (`nonce += 1`), returning the PREVIOUS nonce.
+pub fn WorldState.inc_nonce(mut state: WorldState, address: Address) -> u64 {
+    let idx: u64 = state.touch_account(address, false)
+    let prev: u64 = state.accounts[idx].nonce
+    state.journal.push(JournalEntry.NonceChange { idx, prev })
+    state.accounts[idx].nonce = prev.wrapping_add(1)
+    prev
+}
+
+/// Journaled code deployment for `CREATE` / `CREATE2`.
+pub fn WorldState.deploy_code(mut state: WorldState, address: Address, code: [u8]) {
+    let idx: u64 = state.touch_account(address, true)
+    let prev_code: Vec<u8> = Vec.with_capacity<u8>(state.accounts[idx].code.len())
+    prev_code.push_bytes(state.accounts[idx].code)
+    let prev_hash: B256 = state.accounts[idx].code_hash
+    let prev_jd: Vec<u8> = Vec.with_capacity<u8>(state.accounts[idx].jumpdests.len())
+    prev_jd.push_bytes(state.accounts[idx].jumpdests)
+
+    state.journal.push(JournalEntry.CodeChange {
+        idx,
+        prev_code: move prev_code,
+        prev_hash,
+        prev_jumpdests: move prev_jd,
+    })
+
+    let new_code: Vec<u8> = Vec.with_capacity<u8>(code.len())
+    new_code.push_bytes(code)
+    let new_hash: B256 = if code.len() == 0 {
+        EMPTY_CODE_HASH
+    } else {
+        B256.from_bytes32(keccak256(code))
+    }
+    let new_jd: Vec<u8> = analyze_jumpdests(code)
+    state.accounts[idx].code = move new_code
+    state.accounts[idx].code_hash = new_hash
+    state.accounts[idx].jumpdests = move new_jd
+}
+
+/// Records an account for end-of-transaction destruction (`SELFDESTRUCT`).
+pub fn WorldState.mark_selfdestruct(mut state: WorldState, address: Address) {
+    if !state.selfdestructs.contains(address) {
+        let _ins = state.selfdestructs.insert(address)
+        state.journal.push(JournalEntry.SelfDestructAdded { address })
+    }
+}
+
+/// Returns whether `address` was newly created in the current transaction (EIP-6780).
+@inline
+pub fn WorldState.was_created_in_tx(state: WorldState, address: Address) -> bool {
+    if state.account_index.get_view(address) is .Some(idx) {
+        return state.accounts[idx].created_in_tx
+    }
+    false
+}
+
+/// Emits a log entry into the transaction's log buffer.
+pub fn WorldState.push_log(mut state: WorldState, move entry: Log) {
+    state.logs.push(move entry)
+}
+
+/// Creates a reversible state checkpoint.
+@inline
+pub fn WorldState.checkpoint(state: WorldState) -> Checkpoint {
+    Checkpoint {
+        journal_len: state.journal.len(),
+        logs_len: state.logs.len(),
+        refund: state.refund,
+    }
+}
+
+/// Rolls back every state mutation, log, warm entry, transient write, and refund since `cp`.
+pub fn WorldState.revert(mut state: WorldState, cp: Checkpoint) {
+    while state.journal.len() > cp.journal_len {
+        let entry: JournalEntry = state.journal.pop() ?? break
+        match move entry {
+            .AccountExistence { idx, prev_exists, prev_created } => {
+                state.accounts[idx].exists = prev_exists
+                state.accounts[idx].created_in_tx = prev_created
+            }
+            .BalanceChange { idx, prev } => {
+                state.accounts[idx].balance = prev
+            }
+            .NonceChange { idx, prev } => {
+                state.accounts[idx].nonce = prev
+            }
+            .CodeChange { idx, prev_code, prev_hash, prev_jumpdests } => {
+                state.accounts[idx].code = move prev_code
+                state.accounts[idx].code_hash = prev_hash
+                state.accounts[idx].jumpdests = move prev_jumpdests
+            }
+            .StorageChange { key, prev, had_key } => {
+                if had_key {
+                    state.storage.insert(key, prev)
+                } else {
+                    let _r = state.storage.remove(key)
+                }
+            }
+            .TransientChange { key, prev, had_key } => {
+                if had_key {
+                    state.transient.insert(key, prev)
+                } else {
+                    let _r = state.transient.remove(key)
+                }
+            }
+            .WarmAddressAdded { address } => {
+                let _r = state.warm_addresses.remove(address)
+            }
+            .WarmStorageAdded { key } => {
+                let _r = state.warm_storage.remove(key)
+            }
+            .SelfDestructAdded { address } => {
+                let _r = state.selfdestructs.remove(address)
+            }
+            .TouchedAdded { address } => {
+                let _r = state.touched_accounts.remove(address)
+            }
+        }
+    }
+    state.logs.truncate(cp.logs_len)
+    state.refund = cp.refund
+}
+
+/// Prepares per-transaction ephemeral buffers and EIP-2929/2930/3651 initial warm sets.
+pub fn WorldState.begin_tx(
+    mut state: WorldState,
+    spec: SpecId,
+    caller: Address,
+    target: Address,
+    coinbase: Address,
+    access_list: [AccessListItem],
+) {
+    state.tx_original_storage.clear()
+    state.transient.clear()
+    state.warm_addresses.clear()
+    state.warm_storage.clear()
+    state.selfdestructs.clear()
+    state.touched_accounts.clear()
+    state.journal.clear()
+    state.logs.clear()
+    state.refund = 0i64
+    for i in 0..state.accounts.len() {
+        state.accounts[i].created_in_tx = false
+    }
+    if spec.has_cancun() {
+        let _a = state.warm_addresses.insert(caller)
+        let _b = state.warm_addresses.insert(target)
+        let _c = state.warm_addresses.insert(coinbase)
+        // Warm standard precompile addresses `0x01..=0x09` + `0x0a` (Cancun EIP-4844).
+        let p: u64 = 1
+        while p <= 10 {
+            let _w = state.warm_addresses.insert(Address.from_u64(p))
+            p += 1
+        }
+        // Pre-warm EIP-2930 access list entries.
+        for ai in 0..access_list.len() {
+            let addr: Address = access_list[ai].address
+            let _wa = state.warm_addresses.insert(addr)
+            for ki in 0..access_list[ai].storage_keys.len() {
+                let key: StorageKey = StorageKey { address: addr, slot: access_list[ai].storage_keys[ki] }
+                let _ws = state.warm_storage.insert(key)
+            }
+        }
+    }
+}
+
+/// Finalizes end-of-transaction selfdestructs, EIP-161 empty-account pruning, and clears ephemeral tx buffers.
+pub fn WorldState.finalize_tx(mut state: WorldState, spec: SpecId) {
+    let victims: Vec<Address> = state.selfdestructs.items()
+    for vi in 0..victims.len() {
+        let addr: Address = victims[vi]
+        if state.account_index.get_view(addr) is .Some(idx) {
+            state.accounts[idx].balance = blood_u256.ZERO
+            state.accounts[idx].nonce = 0
+            state.accounts[idx].code = Vec.new<u8>()
+            state.accounts[idx].code_hash = EMPTY_CODE_HASH
+            state.accounts[idx].jumpdests = Vec.new<u8>()
+            state.accounts[idx].exists = false
+            state.accounts[idx].created_in_tx = false
+        }
+        // Remove all persistent storage belonging to the destroyed contract.
+        let keys: Vec<StorageKey> = state.storage.keys()
+        for ki in 0..keys.len() {
+            if keys[ki].address == addr {
+                let _r = state.storage.remove(keys[ki])
+            }
+        }
+    }
+    if spec.has_spurious_dragon() {
+        let touched: Vec<Address> = state.touched_accounts.items()
+        for ti in 0..touched.len() {
+            let addr: Address = touched[ti]
+            if state.account_index.get_view(addr) is .Some(idx) {
+                let acc = state.accounts[idx]
+                if acc.exists && acc.nonce == 0 && acc.balance.is_zero() && acc.code.is_empty() {
+                    state.accounts[idx].exists = false
+                    state.accounts[idx].created_in_tx = false
+                }
+            }
+        }
+    }
+    state.selfdestructs.clear()
+    state.touched_accounts.clear()
+    state.transient.clear()
+    state.tx_original_storage.clear()
+    state.journal.clear()
+}

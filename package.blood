@@ -1,0 +1,20 @@
+Package {
+    name: "blood_evm"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep {
+            name: "blood_u256"
+            source: .Path { path: "vendor/blood_u256" }
+            caps: []
+        }
+        Dep {
+            name: "blood_eth_abi"
+            source: .Git {
+                url: "https://github.com/blood-finance/blood-eth-abi"
+                tag: "v0.1.0"
+            }
+            caps: []
+        }
+    ]
+}

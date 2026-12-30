@@ -1,0 +1,1616 @@
+namespace blood_evm
+
+/// Call frame parameters for executing one EVM invocation (top-level or nested).
+pub struct CallFrame {
+    pub address: Address
+    pub caller: Address
+    pub code_address: Address
+    pub origin: Address
+    pub value: blood_u256.U256
+    pub gas_price: blood_u256.U256
+    pub calldata: Vec<u8>
+    pub code: Vec<u8>
+    pub jumpdests: Vec<u8>
+    pub blob_hashes: Vec<B256>
+    pub gas_limit: u64
+    pub is_static: bool
+    pub depth: u64
+}
+
+/// Internal result of a single execution frame.
+pub struct FrameResult {
+    pub outcome: ExecutionOutcome
+    pub gas_remaining: u64
+}
+
+/// Ensures EVM linear memory has at least `new_words * 32` zero-initialized bytes.
+priv fn grow_memory(mut mem: Vec<u8>, mut mem_words: u64, new_words: u64) {
+    if new_words <= mem_words {
+        return
+    }
+    let target_bytes: u64 = new_words * 32
+    if target_bytes > mem.len() {
+        mem.resize_u8(target_bytes, 0u8)
+    }
+    mem_words = new_words
+}
+
+/// Charges `cost` gas from `gas_left`, returning `true` on success or `false` if OOG.
+@inline
+priv fn charge_gas(mut gas_left: u64, cost: u64) -> bool {
+    if gas_left < cost {
+        gas_left = 0
+        return false
+    }
+    gas_left -= cost
+    true
+}
+
+/// Expands EVM memory for `[offset .. offset + size)` and charges expansion gas.
+/// Returns `true` on success, `false` on overflow / OOG.
+priv fn expand_and_charge_mem(
+    mut gas_left: u64,
+    mut mem: Vec<u8>,
+    mut mem_words: u64,
+    offset_u256: blood_u256.U256,
+    size_u256: blood_u256.U256,
+) -> Option<(u64, u64)> {
+    if size_u256.is_zero() {
+        return .Some((0, 0))
+    }
+    let off: u64 = u256_to_u64_opt(offset_u256) ?? {
+        gas_left = 0
+        return .None
+    }
+    let sz: u64 = u256_to_u64_opt(size_u256) ?? {
+        gas_left = 0
+        return .None
+    }
+    let (delta, new_words) = memory_expansion_cost(mem_words, off, sz) ?? {
+        gas_left = 0
+        return .None
+    }
+    if !charge_gas(mut gas_left, delta) {
+        return .None
+    }
+    grow_memory(mut mem, mut mem_words, new_words)
+    .Some((off, sz))
+}
+
+/// Expands EVM memory for `size` bytes at `offset_u256` where `size` is a known `u64` (e.g. 1 or 32).
+priv fn expand_fixed_mem(
+    mut gas_left: u64,
+    mut mem: Vec<u8>,
+    mut mem_words: u64,
+    offset_u256: blood_u256.U256,
+    size: u64,
+) -> Option<u64> {
+    let off: u64 = u256_to_u64_opt(offset_u256) ?? {
+        gas_left = 0
+        return .None
+    }
+    let (delta, new_words) = memory_expansion_cost(mem_words, off, size) ?? {
+        gas_left = 0
+        return .None
+    }
+    if !charge_gas(mut gas_left, delta) {
+        return .None
+    }
+    grow_memory(mut mem, mut mem_words, new_words)
+    .Some(off)
+}
+
+/// Copies `[src_off .. src_off + sz)` from `src` into `mem[dst_off .. dst_off + sz)`,
+/// zero-padding any bytes past `src.len()`.
+priv fn copy_padded_into_mem(
+    mut mem: Vec<u8>,
+    dst_off: u64,
+    src: [u8],
+    src_off_u256: blood_u256.U256,
+    sz: u64,
+) {
+    if sz == 0 {
+        return
+    }
+    let src_len: u64 = src.len()
+    let src_off_opt: Option<u64> = u256_to_u64_opt(src_off_u256)
+    match src_off_opt {
+        .Some(src_off) => {
+            if src_off >= src_len {
+                for i in 0..sz {
+                    mem[dst_off + i] = 0u8
+                }
+                return
+            }
+            let avail: u64 = src_len - src_off
+            let copy_n: u64 = if avail < sz { avail } else { sz }
+            for i in 0..copy_n {
+                mem[dst_off + i] = src[src_off + i]
+            }
+            for i in copy_n..sz {
+                mem[dst_off + i] = 0u8
+            }
+        }
+        .None => {
+            for i in 0..sz {
+                mem[dst_off + i] = 0u8
+            }
+        }
+    }
+}
+
+/// Core Cancun/Constantinople/Frontier EVM frame interpreter.
+/// Uses a fixed stack array `[U256; 1024]` and cached `JUMPDEST` validity table for `-O3` speed.
+pub fn run_frame(
+    spec: SpecId,
+    block: BlockEnv,
+    mut state: WorldState,
+    frame: CallFrame,
+    trace_enabled: bool,
+    mut trace: Vec<TraceStep>,
+) -> FrameResult {
+    let stack: [blood_u256.U256; 1024] = [blood_u256.ZERO; 1024]
+    let sp: u64 = 0
+    let mem: Vec<u8> = Vec.new<u8>()
+    let mem_words: u64 = 0
+    let ret_data: Vec<u8> = Vec.new<u8>()
+
+    let code: [u8] = frame.code.view_of()
+    let code_len: u64 = code.len()
+    let jumpdests: [u8] = frame.jumpdests.view_of()
+    let gas_left: u64 = frame.gas_limit
+    let pc: u64 = 0
+
+    while pc < code_len {
+        let op: u8 = code[pc]
+        if trace_enabled {
+            let top_opt: Option<blood_u256.U256> = if sp > 0 { .Some(stack[sp - 1]) } else { .None }
+            trace.push(TraceStep {
+                pc,
+                opcode: op,
+                gas_remaining: gas_left,
+                stack_depth: sp,
+                top: top_opt,
+                mem_size: mem_words * 32,
+                depth: frame.depth,
+            })
+        }
+
+        // =====================================================================
+        // 0x00..0x0B: Stop & Arithmetic
+        // =====================================================================
+        if op == 0x00u8 {
+            // STOP
+            return FrameResult {
+                outcome: ExecutionOutcome.Success { reason: SuccessReason.Stop, output: Vec.new<u8>() },
+                gas_remaining: gas_left,
+            }
+        }
+        if op == 0x01u8 {
+            // ADD
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.wrapping_add(a, b)
+            pc += 1
+            continue
+        }
+        if op == 0x02u8 {
+            // MUL
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_LOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.wrapping_mul(a, b)
+            pc += 1
+            continue
+        }
+        if op == 0x03u8 {
+            // SUB
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.wrapping_sub(a, b)
+            pc += 1
+            continue
+        }
+        if op == 0x04u8 {
+            // DIV
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_LOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.evm_div(a, b)
+            pc += 1
+            continue
+        }
+        if op == 0x05u8 {
+            // SDIV
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_LOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.sdiv(a, b)
+            pc += 1
+            continue
+        }
+        if op == 0x06u8 {
+            // MOD
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_LOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.evm_mod(a, b)
+            pc += 1
+            continue
+        }
+        if op == 0x07u8 {
+            // SMOD
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_LOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.smod(a, b)
+            pc += 1
+            continue
+        }
+        if op == 0x08u8 {
+            // ADDMOD
+            if sp < 3 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_MID) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            let m: blood_u256.U256 = stack[sp - 3]
+            sp -= 2
+            stack[sp - 1] = blood_u256.addmod(a, b, m)
+            pc += 1
+            continue
+        }
+        if op == 0x09u8 {
+            // MULMOD
+            if sp < 3 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_MID) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            let m: blood_u256.U256 = stack[sp - 3]
+            sp -= 2
+            stack[sp - 1] = blood_u256.mulmod(a, b, m)
+            pc += 1
+            continue
+        }
+        if op == 0x0Au8 {
+            // EXP
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            let base: blood_u256.U256 = stack[sp - 1]
+            let exp: blood_u256.U256 = stack[sp - 2]
+            if !charge_gas(mut gas_left, exp_cost(spec, exp)) {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            sp -= 1
+            stack[sp - 1] = blood_u256.wrapping_pow(base, exp)
+            pc += 1
+            continue
+        }
+        if op == 0x0Bu8 {
+            // SIGNEXTEND
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_LOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let b_idx: blood_u256.U256 = stack[sp - 1]
+            let val: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.signextend(b_idx, val)
+            pc += 1
+            continue
+        }
+
+        // =====================================================================
+        // 0x10..0x1D: Comparison & Bitwise Logic
+        // =====================================================================
+        if op == 0x10u8 {
+            // LT
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = if blood_u256.lt(a, b) { blood_u256.ONE } else { blood_u256.ZERO }
+            pc += 1
+            continue
+        }
+        if op == 0x11u8 {
+            // GT
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = if blood_u256.gt(a, b) { blood_u256.ONE } else { blood_u256.ZERO }
+            pc += 1
+            continue
+        }
+        if op == 0x12u8 {
+            // SLT
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = if blood_u256.slt(a, b) { blood_u256.ONE } else { blood_u256.ZERO }
+            pc += 1
+            continue
+        }
+        if op == 0x13u8 {
+            // SGT
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = if blood_u256.sgt(a, b) { blood_u256.ONE } else { blood_u256.ZERO }
+            pc += 1
+            continue
+        }
+        if op == 0x14u8 {
+            // EQ
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = if a == b { blood_u256.ONE } else { blood_u256.ZERO }
+            pc += 1
+            continue
+        }
+        if op == 0x15u8 {
+            // ISZERO
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp - 1] = if stack[sp - 1].is_zero() { blood_u256.ONE } else { blood_u256.ZERO }
+            pc += 1
+            continue
+        }
+        if op == 0x16u8 {
+            // AND
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.bitand(a, b)
+            pc += 1
+            continue
+        }
+        if op == 0x17u8 {
+            // OR
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.bitor(a, b)
+            pc += 1
+            continue
+        }
+        if op == 0x18u8 {
+            // XOR
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let a: blood_u256.U256 = stack[sp - 1]
+            let b: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.bitxor(a, b)
+            pc += 1
+            continue
+        }
+        if op == 0x19u8 {
+            // NOT
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp - 1] = blood_u256.bitnot(stack[sp - 1])
+            pc += 1
+            continue
+        }
+        if op == 0x1Au8 {
+            // BYTE
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let idx_u256: blood_u256.U256 = stack[sp - 1]
+            let val: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            let res: blood_u256.U256 = if u256_to_u64_opt(idx_u256) is .Some(idx) {
+                blood_u256.U256.from_u64(val.byte_at(idx).to_u64())
+            } else {
+                blood_u256.ZERO
+            }
+            stack[sp - 1] = res
+            pc += 1
+            continue
+        }
+        if op == 0x1Bu8 {
+            // SHL (Constantinople+)
+            if !spec.has_constantinople() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let sh: blood_u256.U256 = stack[sp - 1]
+            let val: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.shl(sh, val)
+            pc += 1
+            continue
+        }
+        if op == 0x1Cu8 {
+            // SHR (Constantinople+)
+            if !spec.has_constantinople() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let sh: blood_u256.U256 = stack[sp - 1]
+            let val: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.shr(sh, val)
+            pc += 1
+            continue
+        }
+        if op == 0x1Du8 {
+            // SAR (Constantinople+)
+            if !spec.has_constantinople() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let sh: blood_u256.U256 = stack[sp - 1]
+            let val: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            stack[sp - 1] = blood_u256.sar(sh, val)
+            pc += 1
+            continue
+        }
+
+        // =====================================================================
+        // 0x20: KECCAK256
+        // =====================================================================
+        if op == 0x20u8 {
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            let off_u: blood_u256.U256 = stack[sp - 1]
+            let sz_u: blood_u256.U256 = stack[sp - 2]
+            sp -= 1
+            let (off, sz) = expand_and_charge_mem(mut gas_left, mut mem, mut mem_words, off_u, sz_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let k_cost: u64 = keccak256_cost(sz) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            if !charge_gas(mut gas_left, k_cost) {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let digest: [u8; 32] = if sz == 0 {
+                keccak256([])
+            } else {
+                keccak256(mem.view_of()[off .. off + sz])
+            }
+            stack[sp - 1] = blood_u256.U256.from_be_bytes(digest) ?? blood_u256.ZERO
+            pc += 1
+            continue
+        }
+
+        // =====================================================================
+        // 0x30..0x3F: Environmental Information
+        // =====================================================================
+        if op == 0x30u8 {
+            // ADDRESS
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = frame.address.to_u256()
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x31u8 {
+            // BALANCE
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            let target: Address = Address.from_u256(stack[sp - 1])
+            let warm: bool = if spec.has_cancun() { state.warm_address(target) } else { false }
+            if !charge_gas(mut gas_left, balance_cost(spec, warm)) {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            stack[sp - 1] = state.balance_of(target)
+            pc += 1
+            continue
+        }
+        if op == 0x32u8 {
+            // ORIGIN
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = frame.origin.to_u256()
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x33u8 {
+            // CALLER
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = frame.caller.to_u256()
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x34u8 {
+            // CALLVALUE
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = frame.value
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x35u8 {
+            // CALLDATALOAD
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let off_u: blood_u256.U256 = stack[sp - 1]
+            let word: [u8; 32] = [0u8; 32]
+            if u256_to_u64_opt(off_u) is .Some(off) {
+                let cd_len: u64 = frame.calldata.len()
+                if off < cd_len {
+                    let avail: u64 = cd_len - off
+                    let n: u64 = if avail < 32 { avail } else { 32 }
+                    for i in 0..n {
+                        word[i] = frame.calldata[off + i]
+                    }
+                }
+            }
+            stack[sp - 1] = blood_u256.U256.from_be_bytes(word) ?? blood_u256.ZERO
+            pc += 1
+            continue
+        }
+        if op == 0x36u8 {
+            // CALLDATASIZE
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = blood_u256.U256.from_u64(frame.calldata.len())
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x37u8 {
+            // CALLDATACOPY
+            if sp < 3 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            let dst_u: blood_u256.U256 = stack[sp - 1]
+            let src_u: blood_u256.U256 = stack[sp - 2]
+            let sz_u: blood_u256.U256 = stack[sp - 3]
+            sp -= 3
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let (dst, sz) = expand_and_charge_mem(mut gas_left, mut mem, mut mem_words, dst_u, sz_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let c_cost: u64 = copy_word_cost(sz) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            if !charge_gas(mut gas_left, c_cost) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            copy_padded_into_mem(mut mem, dst, frame.calldata, src_u, sz)
+            pc += 1
+            continue
+        }
+        if op == 0x38u8 {
+            // CODESIZE
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = blood_u256.U256.from_u64(code_len)
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x39u8 {
+            // CODECOPY
+            if sp < 3 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            let dst_u: blood_u256.U256 = stack[sp - 1]
+            let src_u: blood_u256.U256 = stack[sp - 2]
+            let sz_u: blood_u256.U256 = stack[sp - 3]
+            sp -= 3
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let (dst, sz) = expand_and_charge_mem(mut gas_left, mut mem, mut mem_words, dst_u, sz_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let c_cost: u64 = copy_word_cost(sz) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            if !charge_gas(mut gas_left, c_cost) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            copy_padded_into_mem(mut mem, dst, code, src_u, sz)
+            pc += 1
+            continue
+        }
+        if op == 0x3Au8 {
+            // GASPRICE
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = frame.gas_price
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x3Bu8 {
+            // EXTCODESIZE
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            let target: Address = Address.from_u256(stack[sp - 1])
+            let warm: bool = if spec.has_cancun() { state.warm_address(target) } else { false }
+            if !charge_gas(mut gas_left, extcode_access_cost(spec, warm)) {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            stack[sp - 1] = blood_u256.U256.from_u64(state.code_len(target))
+            pc += 1
+            continue
+        }
+        if op == 0x3Cu8 {
+            // EXTCODECOPY
+            if sp < 4 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            let target: Address = Address.from_u256(stack[sp - 1])
+            let dst_u: blood_u256.U256 = stack[sp - 2]
+            let src_u: blood_u256.U256 = stack[sp - 3]
+            let sz_u: blood_u256.U256 = stack[sp - 4]
+            sp -= 4
+            let warm: bool = if spec.has_cancun() { state.warm_address(target) } else { false }
+            if !charge_gas(mut gas_left, extcode_access_cost(spec, warm)) {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let (dst, sz) = expand_and_charge_mem(mut gas_left, mut mem, mut mem_words, dst_u, sz_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let c_cost: u64 = copy_word_cost(sz) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            if !charge_gas(mut gas_left, c_cost) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let ext_code: Vec<u8> = state.copy_code(target)
+            copy_padded_into_mem(mut mem, dst, ext_code, src_u, sz)
+            pc += 1
+            continue
+        }
+        if op == 0x3Du8 {
+            // RETURNDATASIZE (Byzantium+)
+            if !spec.has_byzantium() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = blood_u256.U256.from_u64(ret_data.len())
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x3Eu8 {
+            // RETURNDATACOPY (Byzantium+)
+            if !spec.has_byzantium() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp < 3 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            let dst_u: blood_u256.U256 = stack[sp - 1]
+            let src_u: blood_u256.U256 = stack[sp - 2]
+            let sz_u: blood_u256.U256 = stack[sp - 3]
+            sp -= 3
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let src_off: u64 = u256_to_u64_opt(src_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let sz_raw: u64 = u256_to_u64_opt(sz_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            if src_off > ret_data.len() || sz_raw > ret_data.len() - src_off {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let (dst, sz) = expand_and_charge_mem(mut gas_left, mut mem, mut mem_words, dst_u, sz_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let c_cost: u64 = copy_word_cost(sz) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            if !charge_gas(mut gas_left, c_cost) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            for i in 0..sz {
+                mem[dst + i] = ret_data[src_off + i]
+            }
+            pc += 1
+            continue
+        }
+        if op == 0x3Fu8 {
+            // EXTCODEHASH (Constantinople+)
+            if !spec.has_constantinople() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            let target: Address = Address.from_u256(stack[sp - 1])
+            let warm: bool = if spec.has_cancun() { state.warm_address(target) } else { false }
+            if !charge_gas(mut gas_left, extcodehash_cost(spec, warm)) {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            stack[sp - 1] = state.code_hash_of(target)
+            pc += 1
+            continue
+        }
+
+        // =====================================================================
+        // 0x40..0x4A: Block Information
+        // =====================================================================
+        if op == 0x40u8 {
+            // BLOCKHASH
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, 20) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let req_u: blood_u256.U256 = stack[sp - 1]
+            let res: blood_u256.U256 = blood_u256.ZERO
+            if u256_to_u64_opt(req_u) is .Some(req_n) {
+                if u256_to_u64_opt(block.number) is .Some(cur_n) {
+                    if req_n < cur_n && (cur_n - req_n) <= 256 {
+                        if block.block_hashes.get_view(req_n) is .Some(bh) {
+                            res = bh.value
+                        }
+                    }
+                }
+            }
+            stack[sp - 1] = res
+            pc += 1
+            continue
+        }
+        if op == 0x41u8 {
+            // COINBASE
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = block.coinbase.to_u256()
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x42u8 {
+            // TIMESTAMP
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = block.timestamp
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x43u8 {
+            // NUMBER
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = block.number
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x44u8 {
+            // PREVRANDAO / DIFFICULTY
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = block.prevrandao
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x45u8 {
+            // GASLIMIT
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = block.gas_limit
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x46u8 {
+            // CHAINID (Istanbul+ / Cancun)
+            if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = block.chain_id
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x47u8 {
+            // SELFBALANCE (Istanbul+ / Cancun)
+            if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_LOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = state.balance_of(frame.address)
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x48u8 {
+            // BASEFEE (London+ / Cancun)
+            if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = block.basefee
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x49u8 {
+            // BLOBHASH (Cancun EIP-4844, per-tx)
+            if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let idx_u: blood_u256.U256 = stack[sp - 1]
+            let res: blood_u256.U256 = if u256_to_u64_opt(idx_u) is .Some(idx) {
+                if idx < frame.blob_hashes.len() {
+                    frame.blob_hashes[idx].value
+                } else {
+                    blood_u256.ZERO
+                }
+            } else {
+                blood_u256.ZERO
+            }
+            stack[sp - 1] = res
+            pc += 1
+            continue
+        }
+        if op == 0x4Au8 {
+            // BLOBBASEFEE (Cancun EIP-7516)
+            if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = block.blob_basefee
+            sp += 1
+            pc += 1
+            continue
+        }
+
+        // =====================================================================
+        // 0x50..0x5F: Stack, Memory, Storage, Flow, Transient, MCOPY, PUSH0
+        // =====================================================================
+        if op == 0x50u8 {
+            // POP
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            sp -= 1
+            pc += 1
+            continue
+        }
+        if op == 0x51u8 {
+            // MLOAD
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let off: u64 = expand_fixed_mem(mut gas_left, mut mem, mut mem_words, stack[sp - 1], 32) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.MemoryLimitOOG }, gas_remaining: 0 }
+            }
+            stack[sp - 1] = blood_u256.U256.from_be_bytes(mem.view_of()[off .. off + 32]) ?? blood_u256.ZERO
+            pc += 1
+            continue
+        }
+        if op == 0x52u8 {
+            // MSTORE
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let off_u: blood_u256.U256 = stack[sp - 1]
+            let val: blood_u256.U256 = stack[sp - 2]
+            sp -= 2
+            let off: u64 = expand_fixed_mem(mut gas_left, mut mem, mut mem_words, off_u, 32) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.MemoryLimitOOG }, gas_remaining: 0 }
+            }
+            let be: [u8; 32] = val.to_be_bytes()
+            for i in 0..32 {
+                mem[off + i] = be[i]
+            }
+            pc += 1
+            continue
+        }
+        if op == 0x53u8 {
+            // MSTORE8
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let off_u: blood_u256.U256 = stack[sp - 1]
+            let val: blood_u256.U256 = stack[sp - 2]
+            sp -= 2
+            let off: u64 = expand_fixed_mem(mut gas_left, mut mem, mut mem_words, off_u, 1) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.MemoryLimitOOG }, gas_remaining: 0 }
+            }
+            mem[off] = (val.w0 & 0xFFu64).to_u8()
+            pc += 1
+            continue
+        }
+        if op == 0x54u8 {
+            // SLOAD
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            let slot: blood_u256.U256 = stack[sp - 1]
+            let warm: bool = if spec.has_cancun() { state.warm_storage_slot(frame.address, slot) } else { false }
+            if !charge_gas(mut gas_left, sload_cost(spec, warm)) {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            stack[sp - 1] = state.sload(frame.address, slot)
+            pc += 1
+            continue
+        }
+        if op == 0x55u8 {
+            // SSTORE
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if frame.is_static {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StateChangeDuringStaticCall }, gas_remaining: 0 }
+            }
+            let slot: blood_u256.U256 = stack[sp - 1]
+            let new_val: blood_u256.U256 = stack[sp - 2]
+            sp -= 2
+            let orig: blood_u256.U256 = state.original_storage(frame.address, slot)
+            let cur: blood_u256.U256 = state.sload(frame.address, slot)
+            let warm: bool = if spec.has_cancun() { state.warm_storage_slot(frame.address, slot) } else { false }
+            let (cost, ref_delta) = sstore_cost(spec, orig, cur, new_val, warm, gas_left) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            if !charge_gas(mut gas_left, cost) {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            state.refund += ref_delta
+            state.sstore(frame.address, slot, new_val)
+            pc += 1
+            continue
+        }
+        if op == 0x56u8 {
+            // JUMP
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_MID) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let dest_u: blood_u256.U256 = stack[sp - 1]
+            sp -= 1
+            let dest: u64 = u256_to_u64_opt(dest_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidJump }, gas_remaining: 0 }
+            }
+            if dest >= code_len || jumpdests[dest] == 0u8 {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidJump }, gas_remaining: 0 }
+            }
+            pc = dest
+            continue
+        }
+        if op == 0x57u8 {
+            // JUMPI
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_HIGH) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let dest_u: blood_u256.U256 = stack[sp - 1]
+            let cond: blood_u256.U256 = stack[sp - 2]
+            sp -= 2
+            if !cond.is_zero() {
+                let dest: u64 = u256_to_u64_opt(dest_u) ?? {
+                    return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidJump }, gas_remaining: 0 }
+                }
+                if dest >= code_len || jumpdests[dest] == 0u8 {
+                    return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidJump }, gas_remaining: 0 }
+                }
+                pc = dest
+            } else {
+                pc += 1
+            }
+            continue
+        }
+        if op == 0x58u8 {
+            // PC
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = blood_u256.U256.from_u64(pc)
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x59u8 {
+            // MSIZE
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = blood_u256.U256.from_u64(mem_words * 32)
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x5Au8 {
+            // GAS
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = blood_u256.U256.from_u64(gas_left)
+            sp += 1
+            pc += 1
+            continue
+        }
+        if op == 0x5Bu8 {
+            // JUMPDEST
+            if !charge_gas(mut gas_left, GAS_JUMPDEST) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            pc += 1
+            continue
+        }
+        if op == 0x5Cu8 {
+            // TLOAD (Cancun EIP-1153)
+            if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_TLOAD) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp - 1] = state.tload(frame.address, stack[sp - 1])
+            pc += 1
+            continue
+        }
+        if op == 0x5Du8 {
+            // TSTORE (Cancun EIP-1153)
+            if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if frame.is_static {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StateChangeDuringStaticCall }, gas_remaining: 0 }
+            }
+            if !charge_gas(mut gas_left, GAS_TSTORE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let slot: blood_u256.U256 = stack[sp - 1]
+            let val: blood_u256.U256 = stack[sp - 2]
+            sp -= 2
+            state.tstore(frame.address, slot, val)
+            pc += 1
+            continue
+        }
+        if op == 0x5Eu8 {
+            // MCOPY (Cancun EIP-5656)
+            if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp < 3 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            let dst_u: blood_u256.U256 = stack[sp - 1]
+            let src_u: blood_u256.U256 = stack[sp - 2]
+            let sz_u: blood_u256.U256 = stack[sp - 3]
+            sp -= 3
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            if !sz_u.is_zero() {
+                let dst: u64 = u256_to_u64_opt(dst_u) ?? {
+                    return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.MemoryLimitOOG }, gas_remaining: 0 }
+                }
+                let src: u64 = u256_to_u64_opt(src_u) ?? {
+                    return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.MemoryLimitOOG }, gas_remaining: 0 }
+                }
+                let sz: u64 = u256_to_u64_opt(sz_u) ?? {
+                    return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.MemoryLimitOOG }, gas_remaining: 0 }
+                }
+                let c_cost: u64 = copy_word_cost(sz) ?? {
+                    return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+                }
+                if !charge_gas(mut gas_left, c_cost) {
+                    return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+                }
+                let max_off: u64 = if dst > src { dst } else { src }
+                let (delta, new_words) = memory_expansion_cost(mem_words, max_off, sz) ?? {
+                    return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.MemoryLimitOOG }, gas_remaining: 0 }
+                }
+                if !charge_gas(mut gas_left, delta) {
+                    return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+                }
+                grow_memory(mut mem, mut mem_words, new_words)
+                // Overlap-safe copy (memmove semantics).
+                if dst < src {
+                    for i in 0..sz {
+                        mem[dst + i] = mem[src + i]
+                    }
+                } else if dst > src {
+                    let i: u64 = sz
+                    while i > 0 {
+                        i -= 1
+                        mem[dst + i] = mem[src + i]
+                    }
+                }
+            }
+            pc += 1
+            continue
+        }
+        if op == 0x5Fu8 {
+            // PUSH0 (Shanghai+ / Cancun EIP-3855)
+            if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = blood_u256.ZERO
+            sp += 1
+            pc += 1
+            continue
+        }
+
+        // =====================================================================
+        // 0x60..0x7F: PUSH1..PUSH32
+        // =====================================================================
+        if op >= 0x60u8 && op <= 0x7Fu8 {
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let n: u64 = (op - 0x5Fu8).to_u64()
+            let imm_start: u64 = pc + 1
+            if n <= 8 && imm_start + n <= code_len {
+                // Hot fast-path for PUSH1..PUSH8 inside code bounds.
+                let acc: u64 = 0
+                for i in 0..n {
+                    acc = (acc << 8) | code[imm_start + i].to_u64()
+                }
+                stack[sp] = blood_u256.U256.from_u64(acc)
+            } else {
+                let buf: [u8; 32] = [0u8; 32]
+                let dest_start: u64 = 32 - n
+                for i in 0..n {
+                    let b: u8 = if imm_start + i < code_len { code[imm_start + i] } else { 0u8 }
+                    buf[dest_start + i] = b
+                }
+                stack[sp] = blood_u256.U256.from_be_bytes(buf) ?? blood_u256.ZERO
+            }
+            sp += 1
+            pc += 1 + n
+            continue
+        }
+
+        // =====================================================================
+        // 0x80..0x8F: DUP1..DUP16
+        // =====================================================================
+        if op >= 0x80u8 && op <= 0x8Fu8 {
+            let depth_n: u64 = (op - 0x7Fu8).to_u64()
+            if sp < depth_n { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            stack[sp] = stack[sp - depth_n]
+            sp += 1
+            pc += 1
+            continue
+        }
+
+        // =====================================================================
+        // 0x90..0x9F: SWAP1..SWAP16
+        // =====================================================================
+        if op >= 0x90u8 && op <= 0x9Fu8 {
+            let depth_n: u64 = (op - 0x8Fu8).to_u64()
+            if sp < depth_n + 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
+            let tmp: blood_u256.U256 = stack[sp - 1]
+            stack[sp - 1] = stack[sp - 1 - depth_n]
+            stack[sp - 1 - depth_n] = tmp
+            pc += 1
+            continue
+        }
+
+        // =====================================================================
+        // 0xA0..0xA4: LOG0..LOG4
+        // =====================================================================
+        if op >= 0xA0u8 && op <= 0xA4u8 {
+            let topic_count: u64 = (op - 0xA0u8).to_u64()
+            if sp < 2 + topic_count {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 }
+            }
+            if frame.is_static {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StateChangeDuringStaticCall }, gas_remaining: 0 }
+            }
+            let off_u: blood_u256.U256 = stack[sp - 1]
+            let sz_u: blood_u256.U256 = stack[sp - 2]
+            let topics: Vec<B256> = Vec.with_capacity<B256>(topic_count)
+            for ti in 0..topic_count {
+                topics.push(B256.from_u256(stack[sp - 3 - ti]))
+            }
+            sp -= 2 + topic_count
+            let (off, sz) = expand_and_charge_mem(mut gas_left, mut mem, mut mem_words, off_u, sz_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let l_cost: u64 = log_cost(topic_count, sz) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            if !charge_gas(mut gas_left, l_cost) {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let data_vec: Vec<u8> = Vec.with_capacity<u8>(sz)
+            if sz > 0 {
+                data_vec.push_bytes(mem.view_of()[off .. off + sz])
+            }
+            state.push_log(Log {
+                address: frame.address,
+                topics: move topics,
+                data: move data_vec,
+            })
+            pc += 1
+            continue
+        }
+
+        // =====================================================================
+        // 0xF0 / 0xF5: CREATE / CREATE2
+        // =====================================================================
+        if op == 0xF0u8 || op == 0xF5u8 {
+            let is_create2: bool = op == 0xF5u8
+            if is_create2 && !spec.has_constantinople() {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 }
+            }
+            let need_stack: u64 = if is_create2 { 4 } else { 3 }
+            if sp < need_stack {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 }
+            }
+            if frame.is_static {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StateChangeDuringStaticCall }, gas_remaining: 0 }
+            }
+            let val: blood_u256.U256 = stack[sp - 1]
+            let off_u: blood_u256.U256 = stack[sp - 2]
+            let sz_u: blood_u256.U256 = stack[sp - 3]
+            let salt: blood_u256.U256 = if is_create2 { stack[sp - 4] } else { blood_u256.ZERO }
+            sp -= need_stack
+
+            // EIP-3860: check initcode size limit BEFORE memory expansion!
+            if spec.has_cancun() {
+                let sz_check: u64 = u256_to_u64_opt(sz_u) ?? {
+                    return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.CreateInitCodeSizeLimit }, gas_remaining: 0 }
+                }
+                if sz_check > MAX_INITCODE_SIZE {
+                    return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.CreateInitCodeSizeLimit }, gas_remaining: 0 }
+                }
+            }
+            let (off, sz) = expand_and_charge_mem(mut gas_left, mut mem, mut mem_words, off_u, sz_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let c_cost: u64 = create_cost(spec, is_create2, sz) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            if !charge_gas(mut gas_left, c_cost) {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+
+            let init_code: Vec<u8> = Vec.with_capacity<u8>(sz)
+            if sz > 0 {
+                init_code.push_bytes(mem.view_of()[off .. off + sz])
+            }
+            ret_data.clear()
+
+            // Pre-flight checks that push 0 without halting the parent frame.
+            let sender_bal: blood_u256.U256 = state.balance_of(frame.address)
+            let sender_nonce: u64 = state.nonce_of(frame.address)
+            if frame.depth >= MAX_CALL_DEPTH || blood_u256.lt(sender_bal, val) || sender_nonce == std.u64.MAX {
+                stack[sp] = blood_u256.ZERO
+                sp += 1
+                pc += 1
+                continue
+            }
+
+            let child_gas: u64 = call_gas_cap(spec, gas_left)
+            gas_left -= child_gas
+
+            let prev_nonce: u64 = state.inc_nonce(frame.address)
+            let new_addr: Address = if is_create2 {
+                compute_create2_address(frame.address, salt, init_code)
+            } else {
+                compute_create_address(frame.address, prev_nonce)
+            }
+            if spec.has_cancun() {
+                let _w = state.warm_address(new_addr)
+            }
+
+            // Address collision check (consumes forwarded gas, pushes 0).
+            if state.has_create_collision(new_addr) {
+                stack[sp] = blood_u256.ZERO
+                sp += 1
+                pc += 1
+                continue
+            }
+
+            let cp: Checkpoint = state.checkpoint()
+            let _idx = state.touch_account(new_addr, true)
+            if spec.has_spurious_dragon() {
+                let _n = state.inc_nonce(new_addr)
+            }
+            let _ok = state.transfer(frame.address, new_addr, val)
+
+            let jd: Vec<u8> = analyze_jumpdests(init_code)
+            let child_blobs: Vec<B256> = Vec.with_capacity<B256>(frame.blob_hashes.len())
+            for bi in 0..frame.blob_hashes.len() {
+                child_blobs.push(frame.blob_hashes[bi])
+            }
+            let child_frame: CallFrame = CallFrame {
+                address: new_addr,
+                caller: frame.address,
+                code_address: new_addr,
+                origin: frame.origin,
+                value: val,
+                gas_price: frame.gas_price,
+                calldata: Vec.new<u8>(),
+                code: move init_code,
+                jumpdests: move jd,
+                blob_hashes: move child_blobs,
+                gas_limit: child_gas,
+                is_static: false,
+                depth: frame.depth + 1,
+            }
+            let child_res: FrameResult = run_frame(spec, block, mut state, child_frame, trace_enabled, mut trace)
+            match move child_res.outcome {
+                .Success { output, .. } => {
+                    let dep_len: u64 = output.len()
+                    let invalid_ef: bool = spec.has_cancun() && dep_len > 0 && output[0] == 0xEFu8
+                    let too_big: bool = spec.has_spurious_dragon() && dep_len > MAX_CODE_SIZE
+                    let deposit_gas: u64 = dep_len * GAS_CODE_DEPOSIT_PER_BYTE
+                    if invalid_ef || too_big || child_res.gas_remaining < deposit_gas {
+                        state.revert(cp)
+                        stack[sp] = blood_u256.ZERO
+                    } else {
+                        let rem_after_dep: u64 = child_res.gas_remaining - deposit_gas
+                        gas_left += rem_after_dep
+                        state.deploy_code(new_addr, output)
+                        stack[sp] = new_addr.to_u256()
+                    }
+                }
+                .Revert { output } => {
+                    state.revert(cp)
+                    gas_left += child_res.gas_remaining
+                    ret_data = move output
+                    stack[sp] = blood_u256.ZERO
+                }
+                .Halt { .. } => {
+                    state.revert(cp)
+                    stack[sp] = blood_u256.ZERO
+                }
+            }
+            sp += 1
+            pc += 1
+            continue
+        }
+
+        // =====================================================================
+        // 0xF1 / 0xF2 / 0xF4 / 0xFA: CALL / CALLCODE / DELEGATECALL / STATICCALL
+        // =====================================================================
+        if op == 0xF1u8 || op == 0xF2u8 || op == 0xF4u8 || op == 0xFAu8 {
+            if op == 0xF4u8 && !spec.has_homestead() {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 }
+            }
+            if op == 0xFAu8 && !spec.has_byzantium() {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 }
+            }
+            let has_value_arg: bool = op == 0xF1u8 || op == 0xF2u8
+            let need_stack: u64 = if has_value_arg { 7 } else { 6 }
+            if sp < need_stack {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 }
+            }
+            let req_gas_u: blood_u256.U256 = stack[sp - 1]
+            let target: Address = Address.from_u256(stack[sp - 2])
+            let call_val: blood_u256.U256 = if has_value_arg { stack[sp - 3] } else { blood_u256.ZERO }
+            let arg_off_u: blood_u256.U256 = if has_value_arg { stack[sp - 4] } else { stack[sp - 3] }
+            let arg_sz_u: blood_u256.U256 = if has_value_arg { stack[sp - 5] } else { stack[sp - 4] }
+            let ret_off_u: blood_u256.U256 = if has_value_arg { stack[sp - 6] } else { stack[sp - 5] }
+            let ret_sz_u: blood_u256.U256 = if has_value_arg { stack[sp - 7] } else { stack[sp - 6] }
+            sp -= need_stack
+
+            // EIP-214: CALL with non-zero value inside STATICCALL is a static violation halt!
+            if op == 0xF1u8 && frame.is_static && !call_val.is_zero() {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.CallNotAllowedInsideStatic }, gas_remaining: 0 }
+            }
+
+            let warm: bool = if spec.has_cancun() { state.warm_address(target) } else { false }
+            let extra_cost: u64 = call_access_cost(spec, warm)
+            if has_value_arg && !call_val.is_zero() {
+                extra_cost += GAS_CALL_VALUE
+                if op == 0xF1u8 && state.is_empty_account(target) {
+                    extra_cost += GAS_NEW_ACCOUNT
+                }
+            }
+            if !charge_gas(mut gas_left, extra_cost) {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+
+            // Expand memory for BOTH args and return buffer.
+            let (arg_off, arg_sz) = expand_and_charge_mem(mut gas_left, mut mem, mut mem_words, arg_off_u, arg_sz_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let (ret_off, ret_sz) = expand_and_charge_mem(mut gas_left, mut mem, mut mem_words, ret_off_u, ret_sz_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+
+            // Compute forwarded gas + stipend.
+            let cap: u64 = call_gas_cap(spec, gas_left)
+            let req_gas: u64 = u256_to_u64_opt(req_gas_u) ?? std.u64.MAX
+            let forwarded: u64 = if spec.has_eip150() {
+                if req_gas < cap { req_gas } else { cap }
+            } else {
+                if req_gas > gas_left {
+                    return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+                }
+                req_gas
+            }
+            gas_left -= forwarded
+            let stipend: u64 = if has_value_arg && !call_val.is_zero() { GAS_CALL_STIPEND } else { 0 }
+            let child_gas: u64 = forwarded + stipend
+
+            ret_data.clear()
+
+            // Depth or balance failure pushes 0 and refunds child_gas without halting parent.
+            if frame.depth >= MAX_CALL_DEPTH || (has_value_arg && blood_u256.lt(state.balance_of(frame.address), call_val)) {
+                gas_left += child_gas
+                stack[sp] = blood_u256.ZERO
+                sp += 1
+                pc += 1
+                continue
+            }
+
+            let call_input: Vec<u8> = Vec.with_capacity<u8>(arg_sz)
+            if arg_sz > 0 {
+                call_input.push_bytes(mem.view_of()[arg_off .. arg_off + arg_sz])
+            }
+
+            let cp: Checkpoint = state.checkpoint()
+            if op == 0xF1u8 && !frame.is_static {
+                let _ok = state.transfer(frame.address, target, call_val)
+            }
+
+            // Precompile dispatch
+            if is_precompile(spec, target) {
+                let p_res: PrecompileOutcome = execute_precompile(spec, target, call_input, child_gas)
+                match move p_res {
+                    .Ok { gas_used, output } => {
+                        gas_left += child_gas - gas_used
+                        let copy_n: u64 = if ret_sz < output.len() { ret_sz } else { output.len() }
+                        for i in 0..copy_n {
+                            mem[ret_off + i] = output[i]
+                        }
+                        ret_data = move output
+                        stack[sp] = blood_u256.ONE
+                    }
+                    .OutOfGas | .Error => {
+                        state.revert(cp)
+                        stack[sp] = blood_u256.ZERO
+                    }
+                }
+                sp += 1
+                pc += 1
+                continue
+            }
+
+            // Regular account call: fetch target code (and cached jumpdests).
+            let child_code: Vec<u8> = Vec.new<u8>()
+            let child_jd: Vec<u8> = Vec.new<u8>()
+            if state.account_index.get_view(target) is .Some(idx) {
+                if !state.accounts[idx].code.is_empty() {
+                    child_code.push_bytes(state.accounts[idx].code)
+                    child_jd.push_bytes(state.accounts[idx].jumpdests)
+                }
+            }
+            if child_code.is_empty() {
+                // Empty account call succeeds immediately and returns all forwarded gas!
+                gas_left += child_gas
+                stack[sp] = blood_u256.ONE
+                sp += 1
+                pc += 1
+                continue
+            }
+
+            let child_addr: Address = if op == 0xF1u8 || op == 0xFAu8 { target } else { frame.address }
+            let child_caller: Address = if op == 0xF4u8 { frame.caller } else { frame.address }
+            let child_value: blood_u256.U256 = if op == 0xF4u8 { frame.value } else { call_val }
+            let child_static: bool = frame.is_static || (op == 0xFAu8)
+
+            let child_blobs: Vec<B256> = Vec.with_capacity<B256>(frame.blob_hashes.len())
+            for bi in 0..frame.blob_hashes.len() {
+                child_blobs.push(frame.blob_hashes[bi])
+            }
+            let child_frame: CallFrame = CallFrame {
+                address: child_addr,
+                caller: child_caller,
+                code_address: target,
+                origin: frame.origin,
+                value: child_value,
+                gas_price: frame.gas_price,
+                calldata: move call_input,
+                code: move child_code,
+                jumpdests: move child_jd,
+                blob_hashes: move child_blobs,
+                gas_limit: child_gas,
+                is_static: child_static,
+                depth: frame.depth + 1,
+            }
+            let child_res: FrameResult = run_frame(spec, block, mut state, child_frame, trace_enabled, mut trace)
+            match move child_res.outcome {
+                .Success { output, .. } => {
+                    gas_left += child_res.gas_remaining
+                    let copy_n: u64 = if ret_sz < output.len() { ret_sz } else { output.len() }
+                    for i in 0..copy_n {
+                        mem[ret_off + i] = output[i]
+                    }
+                    ret_data = move output
+                    stack[sp] = blood_u256.ONE
+                }
+                .Revert { output } => {
+                    state.revert(cp)
+                    gas_left += child_res.gas_remaining
+                    let copy_n: u64 = if ret_sz < output.len() { ret_sz } else { output.len() }
+                    for i in 0..copy_n {
+                        mem[ret_off + i] = output[i]
+                    }
+                    ret_data = move output
+                    stack[sp] = blood_u256.ZERO
+                }
+                .Halt { .. } => {
+                    state.revert(cp)
+                    stack[sp] = blood_u256.ZERO
+                }
+            }
+            sp += 1
+            pc += 1
+            continue
+        }
+
+        // =====================================================================
+        // 0xF3 / 0xFD / 0xFE / 0xFF: RETURN / REVERT / INVALID / SELFDESTRUCT
+        // =====================================================================
+        if op == 0xF3u8 {
+            // RETURN
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            let off_u: blood_u256.U256 = stack[sp - 1]
+            let sz_u: blood_u256.U256 = stack[sp - 2]
+            sp -= 2
+            let (off, sz) = expand_and_charge_mem(mut gas_left, mut mem, mut mem_words, off_u, sz_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let out: Vec<u8> = Vec.with_capacity<u8>(sz)
+            if sz > 0 {
+                out.push_bytes(mem.view_of()[off .. off + sz])
+            }
+            return FrameResult {
+                outcome: ExecutionOutcome.Success { reason: SuccessReason.Return, output: move out },
+                gas_remaining: gas_left,
+            }
+        }
+        if op == 0xFDu8 {
+            // REVERT (Byzantium+)
+            if !spec.has_byzantium() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
+            if sp < 2 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            let off_u: blood_u256.U256 = stack[sp - 1]
+            let sz_u: blood_u256.U256 = stack[sp - 2]
+            sp -= 2
+            let (off, sz) = expand_and_charge_mem(mut gas_left, mut mem, mut mem_words, off_u, sz_u) ?? {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+            let out: Vec<u8> = Vec.with_capacity<u8>(sz)
+            if sz > 0 {
+                out.push_bytes(mem.view_of()[off .. off + sz])
+            }
+            return FrameResult {
+                outcome: ExecutionOutcome.Revert { output: move out },
+                gas_remaining: gas_left,
+            }
+        }
+        if op == 0xFEu8 {
+            // INVALID
+            return FrameResult {
+                outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidFEOpcode },
+                gas_remaining: 0,
+            }
+        }
+        if op == 0xFFu8 {
+            // SELFDESTRUCT (EIP-6780 in Cancun)
+            if sp < 1 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
+            if frame.is_static {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StateChangeDuringStaticCall }, gas_remaining: 0 }
+            }
+            let beneficiary: Address = Address.from_u256(stack[sp - 1])
+            sp -= 1
+
+            let cost: u64 = if spec.has_eip150() { GAS_SELFDESTRUCT } else { 0 }
+            if spec.has_cancun() {
+                if !state.warm_address(beneficiary) {
+                    cost += GAS_COLD_ACCOUNT_ACCESS
+                }
+            }
+            let self_bal: blood_u256.U256 = state.balance_of(frame.address)
+            if spec.has_eip150() && !self_bal.is_zero() && state.is_empty_account(beneficiary) {
+                cost += GAS_NEW_ACCOUNT
+            }
+            if !charge_gas(mut gas_left, cost) {
+                return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 }
+            }
+
+            let should_destroy: bool = if spec.has_cancun() {
+                state.was_created_in_tx(frame.address)
+            } else {
+                true
+            }
+            if beneficiary != frame.address {
+                let _ok = state.transfer(frame.address, beneficiary, self_bal)
+            } else if should_destroy {
+                // Self-destructing to self burns balance only when actually destroyed!
+                state.zero_balance(frame.address)
+            }
+            if should_destroy {
+                if !spec.has_cancun() && !state.selfdestructs.contains(frame.address) {
+                    state.refund += 24000i64
+                }
+                state.mark_selfdestruct(frame.address)
+            }
+            return FrameResult {
+                outcome: ExecutionOutcome.Success { reason: SuccessReason.SelfDestruct, output: Vec.new<u8>() },
+                gas_remaining: gas_left,
+            }
+        }
+
+        // Unassigned / invalid opcode
+        return FrameResult {
+            outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode },
+            gas_remaining: 0,
+        }
+    }
+
+    // Falling off end of bytecode is an implicit STOP.
+    FrameResult {
+        outcome: ExecutionOutcome.Success { reason: SuccessReason.Stop, output: Vec.new<u8>() },
+        gas_remaining: gas_left,
+    }
+}

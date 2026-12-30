@@ -1,0 +1,2203 @@
+namespace blood_evm
+
+priv fn unwrap_success_output(res: ExecutionResult) -> Vec<u8> {
+    match res.outcome {
+        .Success { output, .. } => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(output.len())
+            out.push_bytes(output)
+            out
+        }
+        _ => Vec.new<u8>()
+    }
+}
+
+priv fn is_success(res: ExecutionResult) -> bool {
+    match res.outcome {
+        .Success { .. } => true
+        _ => false
+    }
+}
+
+// =============================================================================
+// 1. Exact Rust `revm v19.7.0` Cancun Ground-Truth Parity (All 5 Benchmarks)
+// =============================================================================
+
+test "revm_parity_fib_100" {
+    let code: Vec<u8> = hex_decode("6000600160645b80156018576001900391810190916006565b505060005260206000f3")?
+    let res: ExecutionResult = run_bytecode(SpecId.Cancun, code, [], 500_000)
+    assert is_success(res)
+    assert res.gas_used == 5549
+    assert hex_encode_prefixed(unwrap_success_output(res)) == "0x00000000000000000000000000000000000000000000001333db76a7c594bfc3"
+
+    // Also verify full `transact` (includes 21,000 tx intrinsic gas -> 26,549)
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    let caller: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    evm.state.set_account(caller, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    let tx: TxEnv = TxEnv {
+        origin: caller,
+        caller,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 500_000,
+        gas_price: blood_u256.ZERO,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+    }
+    let tx_res: ExecutionResult = evm.transact(move tx)
+    assert is_success(tx_res)
+    assert tx_res.gas_used == 26549
+    assert hex_encode_prefixed(unwrap_success_output(tx_res)) == "0x00000000000000000000000000000000000000000000001333db76a7c594bfc3"
+}
+
+test "revm_parity_mulmod_64" {
+    let code: Vec<u8> = hex_decode("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff436f123456789abcdef123456789abcdef13600760405b8015605257600190039083838209905083600182089050906036565b5060005260206000f3")?
+    let res: ExecutionResult = run_bytecode(SpecId.Cancun, code, [], 500_000)
+    assert is_success(res)
+    assert res.gas_used == 5810
+    assert hex_encode_prefixed(unwrap_success_output(res)) == "0xb3eff2a055bbf5781dd917ad6ad946a5fabc598ba17ae3353191affed9cd8d05"
+}
+
+test "revm_parity_keccak_32x64b" {
+    let code: Vec<u8> = hex_decode("602a600052609960205260205b8015602757600190036040600020806000528118602052600c565b5060206000f3")?
+    let res: ExecutionResult = run_bytecode(SpecId.Cancun, code, [], 500_000)
+    assert is_success(res)
+    assert res.gas_used == 3544
+    assert hex_encode_prefixed(unwrap_success_output(res)) == "0x87d3558c1defdf83a86e722344b6beeaa93cf661b04d3705030a7d7477578a28"
+}
+
+test "revm_parity_cancun_storage_mcopy" {
+    let code: Vec<u8> = hex_decode("60185b8015602c5760019003806003168054815c01820160010180825580825d5f5260205f60205e506002565b5060206020f3")?
+    let res: ExecutionResult = run_bytecode(SpecId.Cancun, code, [], 500_000)
+    assert is_success(res)
+    assert res.gas_used == 99710
+    assert hex_encode_prefixed(unwrap_success_output(res)) == "0x0000000000000000000000000000000000000000000000000000000000000447"
+}
+
+test "revm_parity_nested_call_16x" {
+    let caller_code: Vec<u8> = hex_decode("60105b8015602157805f526020602060205f5f609961c350f150600190036002565b5060206020f3")?
+    let callee_code: Vec<u8> = hex_decode("5f355f5401805f555f5260ee60205fa160205ff3")?
+
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    let callee: Address = Address.from_u64(0x99)
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, caller_code)
+    evm.state.set_account(callee, blood_u256.ZERO, 0, callee_code)
+
+    let tx: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 500_000,
+        gas_price: blood_u256.ZERO,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+    }
+    let res: ExecutionResult = evm.transact(move tx)
+    assert is_success(res)
+    assert res.gas_used == 68014
+    assert res.gas_used - 21000 == 47014
+    assert hex_encode_prefixed(unwrap_success_output(res)) == "0x0000000000000000000000000000000000000000000000000000000000000088"
+    assert res.logs.len() == 16
+    assert res.logs[0].address == callee
+    assert res.logs[0].topics.len() == 1
+    assert res.logs[0].topics[0].value == blood_u256.U256.from_u64(0xee)
+}
+
+// =============================================================================
+// 2. All 6 Precompiles (0x01 ecRecover, 0x02 SHA2-256, 0x03 RIPEMD-160,
+//    0x04 Identity, 0x05 ModExp EIP-2565, 0x09 BLAKE2f EIP-152)
+// =============================================================================
+
+test "precompile_01_ecrecover_valid_and_invalid" {
+    // Real secp256k1 signature for private key 0x4c0883...2318 -> address 0x2c7536e3605d9c16a7a3d7b1898e529396a65c23
+    let hash_v: Vec<u8> = hex_decode("456e9aea5e197a1f1af7a3e85a3212fa4049a3ba34c2289b4c860fc0b0c64ef3")?
+    let r_v: Vec<u8> = hex_decode("809917aa0f28e37b98adb6f9594b691573c2718f3cb9cc84386aaad7be1fdfcc")?
+    let s_v: Vec<u8> = hex_decode("2939e2052edc6928bedb25a0f54ff89271740e922b74247f358e17e60e42a815")?
+    let input: Vec<u8> = Vec.filled<u8>(128, 0u8)
+    for i in 0..32 {
+        input[i] = hash_v[i]
+        input[64 + i] = r_v[i]
+        input[96 + i] = s_v[i]
+    }
+    input[63] = 27u8
+
+    let res: PrecompileOutcome = execute_precompile(SpecId.Cancun, Address.from_u64(1), input, 10_000)
+    match res {
+        .Ok { gas_used, output } => {
+            assert gas_used == 3000
+            assert output.len() == 32
+            assert hex_encode_prefixed(output) == "0x0000000000000000000000002c7536e3605d9c16a7a3d7b1898e529396a65c23"
+        }
+        _ => { assert false }
+    }
+
+    // Invalid v=29 consumes 3000 gas and returns empty output (Yellow Paper).
+    input[63] = 29u8
+    let bad: PrecompileOutcome = execute_precompile(SpecId.Cancun, Address.from_u64(1), input, 10_000)
+    match bad {
+        .Ok { gas_used, output } => {
+            assert gas_used == 3000
+            assert output.len() == 0
+        }
+        _ => { assert false }
+    }
+
+    // Insufficient gas (< 3000) returns OutOfGas.
+    let oog: PrecompileOutcome = execute_precompile(SpecId.Cancun, Address.from_u64(1), input, 2999)
+    match oog {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+}
+
+test "precompile_02_sha256" {
+    let input: [u8] = "abc"
+    let res: PrecompileOutcome = execute_precompile(SpecId.Cancun, Address.from_u64(2), input, 1000)
+    match res {
+        .Ok { gas_used, output } => {
+            assert gas_used == 72 // 60 + 12 * 1
+            assert hex_encode_prefixed(output) == "0xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        }
+        _ => { assert false }
+    }
+}
+
+test "precompile_03_ripemd160" {
+    let empty: PrecompileOutcome = execute_precompile(SpecId.Cancun, Address.from_u64(3), [], 1000)
+    match empty {
+        .Ok { gas_used, output } => {
+            assert gas_used == 600
+            assert hex_encode_prefixed(output) == "0x0000000000000000000000009c1185a5c5e9fc54612808977ee8f548b2258d31"
+        }
+        _ => { assert false }
+    }
+    let abc: [u8] = "abc"
+    let res: PrecompileOutcome = execute_precompile(SpecId.Cancun, Address.from_u64(3), abc, 1000)
+    match res {
+        .Ok { gas_used, output } => {
+            assert gas_used == 720 // 600 + 120 * 1
+            assert hex_encode_prefixed(output) == "0x0000000000000000000000008eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
+        }
+        _ => { assert false }
+    }
+}
+
+test "precompile_04_identity" {
+    let data: Vec<u8> = hex_decode("deadbeefcafebabe")?
+    let res: PrecompileOutcome = execute_precompile(SpecId.Cancun, Address.from_u64(4), data, 1000)
+    match res {
+        .Ok { gas_used, output } => {
+            assert gas_used == 18 // 15 + 3 * 1
+            assert hex_encode_prefixed(output) == "0xdeadbeefcafebabe"
+        }
+        _ => { assert false }
+    }
+}
+
+test "precompile_05_modexp_u256_and_bigint" {
+    // Small fast-path: 3^200 mod 13 = 9 (base_len=1, exp_len=1, mod_len=1)
+    let input: Vec<u8> = Vec.filled<u8>(99, 0u8)
+    input[31] = 1u8
+    input[63] = 1u8
+    input[95] = 1u8
+    input[96] = 3u8
+    input[97] = 200u8
+    input[98] = 13u8
+    let res: PrecompileOutcome = execute_precompile(SpecId.Cancun, Address.from_u64(5), input, 10_000)
+    match res {
+        .Ok { gas_used, output } => {
+            assert gas_used == 200 // EIP-2565 min gas
+            assert output.len() == 1
+            assert output[0] == 9u8
+        }
+        _ => { assert false }
+    }
+
+    // Multi-limb arbitrary big-int path: 40-byte base/modulus: (2^260)^3 mod (2^260 + 5)
+    // Note: 2^260 == -5 (mod 2^260 + 5), so (-5)^3 = -125 == (2^260 + 5) - 125 = 2^260 - 120!
+    let big_in: Vec<u8> = Vec.filled<u8>(96 + 40 + 1 + 40, 0u8)
+    big_in[31] = 40u8
+    big_in[63] = 1u8
+    big_in[95] = 40u8
+    // 2^260 in 40 bytes BE: bit 260 is byte index 40 - 1 - 32 = 7, bit 4 -> 0x10
+    big_in[96 + 7] = 0x10u8
+    big_in[96 + 40] = 3u8
+    big_in[96 + 41 + 7] = 0x10u8
+    big_in[96 + 41 + 39] = 5u8
+    let big_res: PrecompileOutcome = execute_precompile(SpecId.Cancun, Address.from_u64(5), big_in, 50_000)
+    match big_res {
+        .Ok { output, .. } => {
+            assert output.len() == 40
+            // 2^260 - 120 = 0x0f ff..ff 88
+            assert output[7] == 0x0Fu8
+            assert output[8] == 0xFFu8
+            assert output[38] == 0xFFu8
+            assert output[39] == 0x88u8
+        }
+        _ => { assert false }
+    }
+}
+
+test "precompile_09_blake2f_eip152_vector" {
+    // Official EIP-152 test vector: 12 rounds, standard BLAKE2b-512("abc"), final=1.
+    let rounds_h: Vec<u8> = hex_decode("0000000c48c9bdf267e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d182e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b")?
+    let input: Vec<u8> = Vec.filled<u8>(213, 0u8)
+    for i in 0..68 {
+        input[i] = rounds_h[i]
+    }
+    input[68] = 'a'
+    input[69] = 'b'
+    input[70] = 'c'
+    input[196] = 3u8
+    input[212] = 1u8
+    assert input.len() == 213
+    let res: PrecompileOutcome = execute_precompile(SpecId.Cancun, Address.from_u64(9), input, 100)
+    match res {
+        .Ok { gas_used, output } => {
+            assert gas_used == 12
+            assert hex_encode_prefixed(output) == "0xba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+        }
+        _ => { assert false }
+    }
+
+    // Invalid final flag (2) must return PrecompileOutcome.Error
+    input[212] = 2u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(9), input, 100) {
+        .Error => {}
+        _ => { assert false }
+    }
+}
+
+// =============================================================================
+// 3. CREATE, CREATE2, EIP-3541, DELEGATECALL, STATICCALL, REVERT, EIP-6780
+// =============================================================================
+
+test "create_and_create2_and_eip3541_rejection" {
+    // Initcode that returns 4-byte runtime `602a5f5260205ff3` (returns 42):
+    // PUSH8 0x602a5f5260205ff3 -> 67 602a5f5260205ff3
+    // PUSH0 MSTORE (stores right-aligned at bytes 24..32)
+    // PUSH1 8 PUSH1 24 RETURN -> 60086018f3
+    let init: Vec<u8> = hex_decode("67602a5f5260205ff35f5260086018f3")?
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    let deployer: Address = Address.from_u64(0x1111)
+    let tx: TxEnv = TxEnv {
+        origin: deployer,
+        caller: deployer,
+        to: .None,
+        value: blood_u256.ZERO,
+        data: move init,
+        gas_limit: 500_000,
+        gas_price: blood_u256.ZERO,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+    }
+    let res: ExecutionResult = evm.transact(move tx)
+    assert is_success(res)
+    let expected_addr: Address = compute_create_address(deployer, 0)
+    assert res.created_address == .Some(expected_addr)
+    assert evm.state.code_len(expected_addr) == 8
+
+    // Call the newly created contract -> must return 42 (0x2a)
+    let call_tx: TxEnv = TxEnv {
+        origin: deployer,
+        caller: deployer,
+        to: .Some(expected_addr),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 100_000,
+        gas_price: blood_u256.ZERO,
+        nonce: 1,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+    }
+    let call_res: ExecutionResult = evm.transact(move call_tx)
+    assert is_success(call_res)
+    assert hex_encode_prefixed(unwrap_success_output(call_res)) == "0x000000000000000000000000000000000000000000000000000000000000002a"
+
+    // EIP-3541: initcode returning bytecode starting with 0xef MUST halt InvalidCodePrefix!
+    let bad_init: Vec<u8> = hex_decode("60ef5f5360015ff3")? // MSTORE8(0, 0xef), RETURN(0, 1)
+    let bad_tx: TxEnv = TxEnv {
+        origin: deployer,
+        caller: deployer,
+        to: .None,
+        value: blood_u256.ZERO,
+        data: move bad_init,
+        gas_limit: 500_000,
+        gas_price: blood_u256.ZERO,
+        nonce: 2,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+    }
+    let bad_res: ExecutionResult = evm.transact(move bad_tx)
+    match bad_res.outcome {
+        .Halt { reason } => { assert reason == HaltReason.InvalidCodePrefix }
+        _ => { assert false }
+    }
+
+    // CREATE2 from a factory contract: deploys 1-byte `0x00` with salt = 0x77
+    // Initcode = 6000 5f 53 6001 5f f3 (8 bytes): PUSH8 60005f5360015ff3 -> MSTORE(0) -> CREATE2(val=0, off=24, sz=8, salt=0x77) -> MSTORE(0) RETURN(0,32)
+    let factory_code: Vec<u8> = hex_decode("6760005f5360015ff35f526077600860185ff55f5260205ff3")?
+    let factory_addr: Address = Address.from_u64(0x2222)
+    evm.state.set_account(factory_addr, blood_u256.ZERO, 0, factory_code)
+    let f_tx: TxEnv = TxEnv {
+        origin: deployer,
+        caller: deployer,
+        to: .Some(factory_addr),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 500_000,
+        gas_price: blood_u256.ZERO,
+        nonce: 3,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+    }
+    let f_res: ExecutionResult = evm.transact(move f_tx)
+    assert is_success(f_res)
+    let init2: Vec<u8> = hex_decode("60005f5360015ff3")?
+    let want_c2: Address = compute_create2_address(factory_addr, blood_u256.U256.from_u64(0x77), init2)
+    let got_word: blood_u256.U256 = blood_u256.U256.from_be_bytes(unwrap_success_output(f_res))?
+    assert Address.from_u256(got_word) == want_c2
+    assert evm.state.code_len(want_c2) == 1
+}
+
+test "delegatecall_preserves_storage_and_caller" {
+    // Logic contract at 0x88: stores CALLER at slot 0, returns CALLVALUE.
+    // 33 5f 55 34 5f 52 6020 5f f3
+    let logic_code: Vec<u8> = hex_decode("335f55345f5260205ff3")?
+    // Proxy at 0x77: DELEGATECALL(gas=50000, addr=0x88, argOff=0, argSz=0, retOff=0, retSz=32), POP, RETURN(0,32)
+    let proxy_code: Vec<u8> = hex_decode("60205f5f5f608861c350f45060205ff3")?
+
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    let sender: Address = Address.from_u64(0xABCD)
+    let proxy: Address = Address.from_u64(0x77)
+    let logic: Address = Address.from_u64(0x88)
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000), 0, [])
+    evm.state.set_account(proxy, blood_u256.ZERO, 0, proxy_code)
+    evm.state.set_account(logic, blood_u256.ZERO, 0, logic_code)
+
+    let tx: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(proxy),
+        value: blood_u256.U256.from_u64(777),
+        data: Vec.new<u8>(),
+        gas_limit: 200_000,
+        gas_price: blood_u256.ZERO,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+    }
+    let res: ExecutionResult = evm.transact(move tx)
+    assert is_success(res)
+    // Proxy's slot 0 has `sender`, NOT `proxy`; logic's slot 0 remains 0!
+    assert evm.state.sload(proxy, blood_u256.ZERO) == sender.to_u256()
+    assert evm.state.sload(logic, blood_u256.ZERO).is_zero()
+    let ret_val: blood_u256.U256 = blood_u256.U256.from_be_bytes(unwrap_success_output(res))?
+    assert ret_val == blood_u256.U256.from_u64(777)
+}
+
+test "staticcall_blocks_all_state_mutations" {
+    // Target 0x60 tries SSTORE(0, 1)
+    let sstore_code: Vec<u8> = hex_decode("60015f55")?
+    // Target 0x61 tries TSTORE(0, 1)
+    let tstore_code: Vec<u8> = hex_decode("60015f5d")?
+    // Target 0x62 tries LOG0(0, 0)
+    let log_code: Vec<u8> = hex_decode("5f5fa0")?
+    // Caller calls STATICCALL(gas=50000, addr=calldata[0], 0, 0, 0, 0) and returns success flag (must be 0!)
+    // 5f 5f 5f 5f 5f 35 61c350 fa 5f 52 6020 5f f3
+    let caller_code: Vec<u8> = hex_decode("5f5f5f5f5f3561c350fa5f5260205ff3")?
+
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    let sender: Address = Address.from_u64(1)
+    let caller_addr: Address = Address.from_u64(0x50)
+    evm.state.set_account(caller_addr, blood_u256.ZERO, 0, caller_code)
+    evm.state.set_account(Address.from_u64(0x60), blood_u256.ZERO, 0, sstore_code)
+    evm.state.set_account(Address.from_u64(0x61), blood_u256.ZERO, 0, tstore_code)
+    evm.state.set_account(Address.from_u64(0x62), blood_u256.ZERO, 0, log_code)
+
+    for target_id in 0x60u64..0x63u64 {
+        let cd: Vec<u8> = Vec.with_capacity<u8>(32)
+        let be: [u8; 32] = blood_u256.U256.from_u64(target_id).to_be_bytes()
+        cd.push_bytes(be)
+        let tx: TxEnv = TxEnv {
+            origin: sender,
+            caller: sender,
+            to: .Some(caller_addr),
+            value: blood_u256.ZERO,
+            data: move cd,
+            gas_limit: 200_000,
+            gas_price: blood_u256.ZERO,
+            nonce: target_id - 0x60u64,
+            access_list: Vec.new<AccessListItem>(),
+            blob_hashes: Vec.new<B256>(),
+        }
+        let res: ExecutionResult = evm.transact(move tx)
+        assert is_success(res)
+        let flag: blood_u256.U256 = blood_u256.U256.from_be_bytes(unwrap_success_output(res))?
+        assert flag.is_zero()
+        assert evm.state.sload(Address.from_u64(target_id), blood_u256.ZERO).is_zero()
+        assert res.logs.len() == 0
+    }
+}
+
+test "nested_revert_rolls_back_state_balance_transient_and_logs" {
+    // Child at 0x91: SSTORE(0, 0x99), TSTORE(0, 0x88), LOG0(0, 0), REVERT(0, 0)
+    let child_code: Vec<u8> = hex_decode("60995f5560885f5d5f5fa05f5ffd")?
+    // Parent at 0x90: SSTORE(0, 0x11), CALL(gas=80000, addr=0x91, val=500, 0, 0, 0, 0), MSTORE(0), RETURN(0, 32)
+    let parent_code: Vec<u8> = hex_decode("60115f555f5f5f5f6101f4609162013880f15f5260205ff3")?
+
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    let sender: Address = Address.from_u64(1)
+    let parent: Address = Address.from_u64(0x90)
+    let child: Address = Address.from_u64(0x91)
+    evm.state.set_account(parent, blood_u256.U256.from_u64(1000), 0, parent_code)
+    evm.state.set_account(child, blood_u256.U256.from_u64(10), 0, child_code)
+
+    let tx: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(parent),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 300_000,
+        gas_price: blood_u256.ZERO,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+    }
+    let res: ExecutionResult = evm.transact(move tx)
+    assert is_success(res)
+    // Child call returned 0 (reverted)
+    let flag: blood_u256.U256 = blood_u256.U256.from_be_bytes(unwrap_success_output(res))?
+    assert flag.is_zero()
+    // Parent's own SSTORE survived, child's SSTORE & value transfer & LOG0 were rolled back!
+    assert evm.state.sload(parent, blood_u256.ZERO) == blood_u256.U256.from_u64(0x11)
+    assert evm.state.sload(child, blood_u256.ZERO).is_zero()
+    assert evm.state.balance_of(parent) == blood_u256.U256.from_u64(1000)
+    assert evm.state.balance_of(child) == blood_u256.U256.from_u64(10)
+    assert res.logs.len() == 0
+}
+
+test "eip6780_selfdestruct_cancun_semantics" {
+    // Contract that calls SELFDESTRUCT(0xBEEF): PUSH2 0xBEEF SELFDESTRUCT -> 61beefff
+    let sd_code: Vec<u8> = hex_decode("61beefff")?
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    let sender: Address = Address.from_u64(1)
+    let existing: Address = Address.from_u64(0xAA)
+    let beneficiary: Address = Address.from_u64(0xBEEF)
+    evm.state.set_account(existing, blood_u256.U256.from_u64(500), 1, sd_code)
+    evm.state.set_storage(existing, blood_u256.ONE, blood_u256.U256.from_u64(42))
+
+    // Pre-existing contract under Cancun EIP-6780: transfers balance, DOES NOT delete code/storage!
+    let tx1: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .Some(existing),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 200_000,
+        gas_price: blood_u256.ZERO,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+    }
+    let res1: ExecutionResult = evm.transact(move tx1)
+    assert is_success(res1)
+    assert evm.state.balance_of(existing).is_zero()
+    assert evm.state.balance_of(beneficiary) == blood_u256.U256.from_u64(500)
+    assert evm.state.code_len(existing) == 4
+    assert evm.state.sload(existing, blood_u256.ONE) == blood_u256.U256.from_u64(42)
+
+    // Newly created contract in the SAME tx: initcode calls SELFDESTRUCT(0xBEEF) -> MUST be destroyed!
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1000), 0, [])
+    let tx2: TxEnv = TxEnv {
+        origin: sender,
+        caller: sender,
+        to: .None,
+        value: blood_u256.U256.from_u64(250),
+        data: move sd_code,
+        gas_limit: 200_000,
+        gas_price: blood_u256.ZERO,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+    }
+    let res2: ExecutionResult = evm.transact(move tx2)
+    assert is_success(res2)
+    assert evm.state.balance_of(beneficiary) == blood_u256.U256.from_u64(750)
+    let created: Address = compute_create_address(sender, 0)
+    assert evm.state.code_len(created) == 0
+    assert evm.state.balance_of(created).is_zero()
+}
+
+test "trace_capture_records_steps" {
+    let code: Vec<u8> = hex_decode("600260030100")? // PUSH1 2, PUSH1 3, ADD, STOP
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    evm.trace_enabled = true
+    let caller: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(2)
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    let jd: Vec<u8> = analyze_jumpdests(code)
+    let frame: CallFrame = CallFrame {
+        address: target,
+        caller,
+        code_address: target,
+        origin: caller,
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: Vec.new<u8>(),
+        code: move code,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<B256>(),
+        gas_limit: 1000,
+        is_static: false,
+        depth: 0,
+    }
+    let res: ExecutionResult = evm.execute_frame(move frame)
+    assert is_success(res)
+    assert res.trace.len() == 4
+    assert res.trace[0].opcode == 0x60u8
+    assert res.trace[2].opcode == 0x01u8
+    assert res.trace[3].opcode == 0x00u8
+    assert res.trace[3].top == .Some(blood_u256.U256.from_u64(5))
+}
+
+// =============================================================================
+// 4. Seeded Fuzz Tests (`blood test --fuzz 5s`)
+// =============================================================================
+
+test "fuzz_random_bytecode_gas_and_stack_invariants" (seed: u64, mut t: std.Tape) {
+    let _s = seed
+    let len: u64 = 1 + t.pick(48)
+    let code: Vec<u8> = Vec.with_capacity<u8>(len)
+    for _ in 0..len {
+        code.push(t.pick(256).to_u8())
+    }
+    let gas_limit: u64 = 500 + t.pick(50_000)
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    evm.trace_enabled = true
+    let caller: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    evm.state.set_account(target, blood_u256.U256.from_u64(1000), 1, code)
+    let jd: Vec<u8> = analyze_jumpdests(code)
+    let frame: CallFrame = CallFrame {
+        address: target,
+        caller,
+        code_address: target,
+        origin: caller,
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: Vec.new<u8>(),
+        code: move code,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<B256>(),
+        gas_limit,
+        is_static: false,
+        depth: 0,
+    }
+    let res: ExecutionResult = evm.execute_frame(move frame)
+    assert res.gas_used <= gas_limit
+    assert res.gas_used + res.gas_remaining == gas_limit
+    // Verify monotonic non-increasing gas across every step at depth 0 and stack bounds <= 1024!
+    let prev_gas: u64 = gas_limit
+    for i in 0..res.trace.len() {
+        assert res.trace[i].stack_depth <= 1024
+        if res.trace[i].depth == 0 {
+            assert res.trace[i].gas_remaining <= prev_gas
+            prev_gas = res.trace[i].gas_remaining
+        }
+    }
+}
+
+test "fuzz_staticcall_write_impossibility" (seed: u64, mut t: std.Tape) {
+    let _s = seed
+    // Generate random bytecode heavily biased toward state-mutating opcodes under `is_static = true`.
+    let ops: [u8; 16] = [
+        0x55u8, 0x5Du8, 0xA0u8, 0xA1u8, 0xF0u8, 0xF5u8, 0xFFu8, 0xF1u8,
+        0x60u8, 0x5Fu8, 0x01u8, 0x52u8, 0x54u8, 0x5Cu8, 0x80u8, 0x00u8,
+    ]
+    let len: u64 = 4 + t.pick(32)
+    let code: Vec<u8> = Vec.with_capacity<u8>(len)
+    for _ in 0..len {
+        code.push(ops[t.pick(16)])
+    }
+
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    let caller: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    evm.state.set_account(target, blood_u256.U256.from_u64(9999), 5, code)
+    evm.state.set_storage(target, blood_u256.ZERO, blood_u256.U256.from_u64(12345))
+
+    let jd: Vec<u8> = analyze_jumpdests(code)
+    let frame: CallFrame = CallFrame {
+        address: target,
+        caller,
+        code_address: target,
+        origin: caller,
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: Vec.new<u8>(),
+        code: move code,
+        jumpdests: move jd,
+        blob_hashes: Vec.new<B256>(),
+        gas_limit: 50_000,
+        is_static: true,
+        depth: 0,
+    }
+    let res: ExecutionResult = evm.execute_frame(move frame)
+    // Under STATICCALL, persistent state, balance, nonce, and logs MUST NEVER change!
+    assert evm.state.sload(target, blood_u256.ZERO) == blood_u256.U256.from_u64(12345)
+    assert evm.state.balance_of(target) == blood_u256.U256.from_u64(9999)
+    assert evm.state.nonce_of(target) == 5
+    assert res.logs.len() == 0
+}
+
+// =============================================================================
+// 5. Hardening & Audit Regression Tests (C-1, C-2, H-1, H-2, H-3, M-1, M-3, M-4, L-1, L-3)
+// =============================================================================
+
+priv fn is_halt(res: ExecutionResult, want: HaltReason) -> bool {
+    match res.outcome {
+        .Halt { reason } => reason == want
+        _ => false
+    }
+}
+
+priv fn make_tx(caller: Address, to: Option<Address>, data: [u8], nonce: u64) -> TxEnv {
+    let d: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    d.push_bytes(data)
+    TxEnv {
+        origin: caller,
+        caller,
+        to,
+        value: blood_u256.ZERO,
+        data: move d,
+        gas_limit: 500_000,
+        gas_price: blood_u256.ZERO,
+        nonce,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+    }
+}
+
+test "audit_c1_h3_create_collision_top_level_and_eip7610_storage" {
+    let init: Vec<u8> = hex_decode("60015f5360015ff3")?
+    let sender: Address = Address.from_u64(0x1234)
+
+    // Case 1: Top-level CREATE collision via existing nonce != 0
+    let evm1: Evm = Evm.new(SpecId.Cancun)
+    let target1: Address = compute_create_address(sender, 0)
+    evm1.state.set_account(target1, blood_u256.U256.from_u64(777), 1, [])
+    let r1: ExecutionResult = evm1.transact(make_tx(sender, .None, init, 0))
+    assert is_halt(r1, HaltReason.CreateCollision)
+    assert r1.gas_used == 500_000
+    assert r1.gas_remaining == 0
+    assert evm1.state.nonce_of(sender) == 1
+    assert evm1.state.nonce_of(target1) == 1
+    assert evm1.state.balance_of(target1) == blood_u256.U256.from_u64(777)
+    assert evm1.state.code_len(target1) == 0
+
+    // Case 2: Top-level CREATE collision via existing code != empty
+    let evm2: Evm = Evm.new(SpecId.Cancun)
+    let target2: Address = compute_create_address(sender, 0)
+    evm2.state.set_account(target2, blood_u256.ZERO, 0, [0x00u8])
+    let r2: ExecutionResult = evm2.transact(make_tx(sender, .None, init, 0))
+    assert is_halt(r2, HaltReason.CreateCollision)
+    assert evm2.state.code_len(target2) == 1
+
+    // Case 3: EIP-7610 collision via non-empty persistent storage (nonce == 0, code == empty!)
+    let evm3: Evm = Evm.new(SpecId.Cancun)
+    let target3: Address = compute_create_address(sender, 0)
+    evm3.state.set_storage(target3, blood_u256.U256.from_u64(9), blood_u256.U256.from_u64(42))
+    assert evm3.state.has_create_collision(target3)
+    let r3: ExecutionResult = evm3.transact(make_tx(sender, .None, init, 0))
+    assert is_halt(r3, HaltReason.CreateCollision)
+    assert evm3.state.sload(target3, blood_u256.U256.from_u64(9)) == blood_u256.U256.from_u64(42)
+
+    // Clearing storage removes EIP-7610 collision
+    evm3.state.set_storage(target3, blood_u256.U256.from_u64(9), blood_u256.ZERO)
+    assert !evm3.state.has_create_collision(target3)
+}
+
+test "audit_c2_fail_closed_unimplemented_precompiles" {
+    // 0x06..0x08 active Byzantium+, 0x0a active Cancun only
+    for id in 6u64..9u64 {
+        let addr: Address = Address.from_u64(id)
+        assert !is_precompile(SpecId.Frontier, addr)
+        assert is_precompile(SpecId.Constantinople, addr)
+        assert is_precompile(SpecId.Cancun, addr)
+        match execute_precompile(SpecId.Cancun, addr, [], 100_000) {
+            .Error => {}
+            _ => { assert false }
+        }
+        match execute_precompile(SpecId.Constantinople, addr, [], 100_000) {
+            .Error => {}
+            _ => { assert false }
+        }
+    }
+    let addr_0a: Address = Address.from_u64(10)
+    assert !is_precompile(SpecId.Frontier, addr_0a)
+    assert !is_precompile(SpecId.Constantinople, addr_0a)
+    assert is_precompile(SpecId.Cancun, addr_0a)
+    match execute_precompile(SpecId.Cancun, addr_0a, [], 100_000) {
+        .Error => {}
+        _ => { assert false }
+    }
+    assert !is_precompile(SpecId.Cancun, Address.from_u64(0))
+    assert !is_precompile(SpecId.Cancun, Address.from_u64(11))
+    assert !is_precompile(SpecId.Cancun, Address { hi: 1u32, mid: 0, lo: 1 })
+    assert !is_precompile(SpecId.Cancun, Address { hi: 0u32, mid: 1, lo: 1 })
+
+    // CALL to 0x06 and 0x0a MUST return 0 on stack AND consume all forwarded gas (not succeed as EOA!)
+    // PUSH0 PUSH0 PUSH0 PUSH0 PUSH0 PUSH1 <addr> PUSH2 0x2710 CALL PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+    let call_06: Vec<u8> = hex_decode("5f5f5f5f5f6006612710f15f5260205ff3")?
+    let res_06: ExecutionResult = run_bytecode(SpecId.Cancun, call_06, [], 100_000)
+    assert is_success(res_06)
+    assert blood_u256.U256.from_be_bytes(unwrap_success_output(res_06))?.is_zero()
+    assert res_06.gas_used > 10_000 // consumed all 10,000 forwarded gas!
+
+    let call_0a: Vec<u8> = hex_decode("5f5f5f5f5f600a612710f15f5260205ff3")?
+    let res_0a: ExecutionResult = run_bytecode(SpecId.Cancun, call_0a, [], 100_000)
+    assert is_success(res_0a)
+    assert blood_u256.U256.from_be_bytes(unwrap_success_output(res_0a))?.is_zero()
+    assert res_0a.gas_used > 10_000
+
+    // Top-level transact to 0x06 halts with PrecompileError
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    let sender: Address = Address.from_u64(0x999)
+    let tx_06: ExecutionResult = evm.transact(make_tx(sender, .Some(Address.from_u64(6)), [], 0))
+    assert is_halt(tx_06, HaltReason.PrecompileError)
+}
+
+test "audit_h1_tx_validation_and_eip1559_fee_accounting" {
+    let sender: Address = Address.from_u64(0xAAA)
+    let target: Address = Address.from_u64(0xBBB)
+    let coinbase: Address = Address.from_u64(0xCCC)
+
+    // 1. EIP-3607: sender with code rejected before any state mutation
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    evm.block.coinbase = coinbase
+    evm.block.basefee = blood_u256.U256.from_u64(10)
+    evm.state.set_account(sender, blood_u256.U256.from_u64(10_000_000), 0, [0x00u8])
+    let t_3607: TxEnv = make_tx(sender, .Some(target), [], 0)
+    t_3607.gas_price = blood_u256.U256.from_u64(15)
+    assert is_halt(evm.transact(move t_3607), HaltReason.InvalidTransaction)
+    assert evm.state.nonce_of(sender) == 0
+
+    // 2. EIP-2681: sender nonce == u64::MAX rejected
+    evm.state.set_account(sender, blood_u256.U256.from_u64(10_000_000), std.u64.MAX, [])
+    let t_2681: TxEnv = make_tx(sender, .Some(target), [], std.u64.MAX)
+    t_2681.gas_price = blood_u256.U256.from_u64(15)
+    assert is_halt(evm.transact(move t_2681), HaltReason.InvalidTransaction)
+
+    // 3. Nonce mismatch rejected
+    evm.state.set_account(sender, blood_u256.U256.from_u64(10_000_000), 2, [])
+    let t_nonce: TxEnv = make_tx(sender, .Some(target), [], 1)
+    t_nonce.gas_price = blood_u256.U256.from_u64(15)
+    assert is_halt(evm.transact(move t_nonce), HaltReason.InvalidTransaction)
+    assert evm.state.nonce_of(sender) == 2
+
+    // 4. gas_price < basefee rejected on Cancun
+    let t_bf: TxEnv = make_tx(sender, .Some(target), [], 2)
+    t_bf.gas_price = blood_u256.U256.from_u64(9)
+    assert is_halt(evm.transact(move t_bf), HaltReason.InvalidTransaction)
+
+    // 5. Insufficient balance for value + gas_limit * gas_price rejected
+    let t_bal: TxEnv = make_tx(sender, .Some(target), [], 2)
+    t_bal.gas_limit = 100_000
+    t_bal.gas_price = blood_u256.U256.from_u64(200) // 20_000_000 > 10_000_000
+    assert is_halt(evm.transact(move t_bal), HaltReason.InvalidTransaction)
+    assert evm.state.balance_of(sender) == blood_u256.U256.from_u64(10_000_000)
+
+    // 6. Overflow in gas_limit * gas_price rejected
+    let t_ov: TxEnv = make_tx(sender, .Some(target), [], 2)
+    t_ov.gas_limit = 100_000
+    t_ov.gas_price = blood_u256.MAX
+    assert is_halt(evm.transact(move t_ov), HaltReason.InvalidTransaction)
+
+    // 7. Intrinsic gas too low rejected
+    let t_intr: TxEnv = make_tx(sender, .Some(target), [], 2)
+    t_intr.gas_limit = 20_999
+    t_intr.gas_price = blood_u256.U256.from_u64(15)
+    assert is_halt(evm.transact(move t_intr), HaltReason.OutOfGas)
+
+    // 8. Valid EIP-1559 Cancun tx: exact upfront deduction, refund, and coinbase tip (gas_price - basefee)!
+    let t_ok: TxEnv = make_tx(sender, .Some(target), [], 2)
+    t_ok.gas_limit = 100_000
+    t_ok.gas_price = blood_u256.U256.from_u64(15) // tip = 15 - 10 = 5
+    t_ok.value = blood_u256.U256.from_u64(1000)
+    let r_ok: ExecutionResult = evm.transact(move t_ok)
+    assert is_success(r_ok)
+    assert r_ok.gas_used == 21_000
+    assert r_ok.gas_remaining == 79_000
+    assert evm.state.nonce_of(sender) == 3
+    assert evm.state.balance_of(target) == blood_u256.U256.from_u64(1000)
+    // Caller paid 1000 + 21000 * 15 = 316000
+    assert evm.state.balance_of(sender) == blood_u256.U256.from_u64(10_000_000 - 316_000)
+    // Coinbase received 21000 * (15 - 10) = 105000 (basefee 21000 * 10 burned!)
+    assert evm.state.balance_of(coinbase) == blood_u256.U256.from_u64(105_000)
+
+    // 9. Pre-Cancun (Constantinople): coinbase receives full gas_price (no basefee burn)
+    let evm_c: Evm = Evm.new(SpecId.Constantinople)
+    evm_c.block.coinbase = coinbase
+    evm_c.block.basefee = blood_u256.U256.from_u64(10)
+    evm_c.state.set_account(sender, blood_u256.U256.from_u64(10_000_000), 0, [])
+    let t_c: TxEnv = make_tx(sender, .Some(target), [], 0)
+    t_c.gas_limit = 50_000
+    t_c.gas_price = blood_u256.U256.from_u64(12)
+    let r_c: ExecutionResult = evm_c.transact(move t_c)
+    assert is_success(r_c)
+    assert evm_c.state.balance_of(coinbase) == blood_u256.U256.from_u64(21_000 * 12)
+}
+
+test "audit_h2_eip2930_access_lists_and_m1_per_tx_blobhash" {
+    // Contract reads SLOAD(slot=7) and BALANCE(0x777) and BLOBHASH(0) and BLOBHASH(1)
+    let code: Vec<u8> = hex_decode("6007545061077731505f495f5260014960205260405ff3")?
+    let sender: Address = Address.from_u64(0x10)
+    let target: Address = Address.from_u64(0x20)
+    let ext: Address = Address.from_u64(0x777)
+
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    evm.state.set_account(ext, blood_u256.U256.from_u64(5), 0, [])
+
+    // Without access list: SLOAD(7) cold=2100, BALANCE(0x777) cold=2600
+    let tx_cold: TxEnv = make_tx(sender, .Some(target), [], 0)
+    let bh0: B256 = B256.from_u256(blood_u256.U256.from_u64(0xCAFE))
+    tx_cold.blob_hashes.push(bh0)
+    let r_cold: ExecutionResult = evm.transact_readonly(move tx_cold)
+    assert is_success(r_cold)
+    let out_cold: Vec<u8> = unwrap_success_output(r_cold)
+    assert out_cold.len() == 64
+    assert blood_u256.U256.from_be_bytes(out_cold.view_of()[0..32])? == blood_u256.U256.from_u64(0xCAFE)
+    assert blood_u256.U256.from_be_bytes(out_cold.view_of()[32..64])?.is_zero()
+
+    // With access list pre-warming (target, [7]) and (ext, []):
+    // Intrinsic adds 2*2400 + 1*1900 = 6700; execution saves (2100-100) + (2600-100) = 4500!
+    // Net delta = +6700 - 4500 = +2200!
+    let tx_warm: TxEnv = make_tx(sender, .Some(target), [], 0)
+    let keys1: Vec<blood_u256.U256> = Vec.new<blood_u256.U256>()
+    keys1.push(blood_u256.U256.from_u64(7))
+    tx_warm.access_list.push(AccessListItem { address: target, storage_keys: move keys1 })
+    tx_warm.access_list.push(AccessListItem { address: ext, storage_keys: Vec.new<blood_u256.U256>() })
+    let r_warm: ExecutionResult = evm.transact_readonly(move tx_warm)
+    assert is_success(r_warm)
+    assert r_warm.gas_used == r_cold.gas_used + 2200
+}
+
+test "audit_m3_eip161_staticcall_and_empty_account_pruning" {
+    // Inside STATICCALL, zero-value CALL to non-existent 0xdead must NOT set exists=true!
+    // Caller 0x50: STATICCALL(50000, 0x51, 0,0,0,0) -> 5f5f5f5f605161c350fa5000
+    // Callee 0x51: CALL(5000, 0xdead, 0, 0,0,0,0) -> 5f5f5f5f5f61dead611388f15000
+    let c50: Vec<u8> = hex_decode("5f5f5f5f605161c350fa5000")?
+    let c51: Vec<u8> = hex_decode("5f5f5f5f5f61dead611388f15000")?
+    let sender: Address = Address.from_u64(1)
+    let dead: Address = Address.from_u64(0xdead)
+
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    evm.state.set_account(Address.from_u64(0x50), blood_u256.ZERO, 0, c50)
+    evm.state.set_account(Address.from_u64(0x51), blood_u256.ZERO, 0, c51)
+    let r1: ExecutionResult = evm.transact(make_tx(sender, .Some(Address.from_u64(0x50)), [], 0))
+    assert is_success(r1)
+    assert evm.state.is_empty_account(dead)
+    // Verify dead account was NEVER even created with exists=true
+    if evm.state.account_index.get_view(dead) is .Some(idx) {
+        assert !evm.state.accounts[idx].exists
+    }
+
+    // Outside STATICCALL, zero-value transfer touches empty account, then finalize_tx prunes it on Cancun!
+    let evm2: Evm = Evm.new(SpecId.Cancun)
+    let r2: ExecutionResult = evm2.transact(make_tx(sender, .Some(dead), [], 0))
+    assert is_success(r2)
+    if evm2.state.account_index.get_view(dead) is .Some(idx) {
+        assert !evm2.state.accounts[idx].exists
+    }
+}
+
+test "audit_m4_l1_l3_fork_gates_eip3860_before_mem_and_underflow_before_static" {
+    // 1. DELEGATECALL gated against Frontier
+    let dc_code: Vec<u8> = hex_decode("600060006000600060016001f4")?
+    assert is_halt(run_bytecode(SpecId.Frontier, dc_code, [], 100_000), HaltReason.InvalidOpcode)
+
+    // 2. EIP-3860: CREATE with sz = 49153 (MAX_INITCODE_SIZE + 1) and huge offset MUST halt
+    // CreateInitCodeSizeLimit BEFORE memory expansion!
+    // PUSH3 0x00c001 (49153), PUSH8 0x00ffffffffffffff (huge offset), PUSH0 (val), CREATE
+    let big_c: Vec<u8> = hex_decode("6200c0016700ffffffffffffff5ff0")?
+    assert is_halt(run_bytecode(SpecId.Cancun, big_c, [], 100_000), HaltReason.CreateInitCodeSizeLimit)
+    // Also sz > u64::MAX
+    let huge_c: Vec<u8> = hex_decode("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff5f5ff0")?
+    assert is_halt(run_bytecode(SpecId.Cancun, huge_c, [], 100_000), HaltReason.CreateInitCodeSizeLimit)
+
+    // 3. Stack underflow checked BEFORE is_static on SSTORE, TSTORE, LOG0..LOG4, CREATE, CREATE2, SELFDESTRUCT!
+    let static_ops: [u8; 10] = [0x55u8, 0x5Du8, 0xA0u8, 0xA1u8, 0xA2u8, 0xA3u8, 0xA4u8, 0xF0u8, 0xF5u8, 0xFFu8]
+    for i in 0..10 {
+        let evm: Evm = Evm.new(SpecId.Cancun)
+        let code: Vec<u8> = Vec.new<u8>()
+        code.push(static_ops[i])
+        let jd: Vec<u8> = analyze_jumpdests(code)
+        let frame: CallFrame = CallFrame {
+            address: Address.from_u64(0x42),
+            caller: Address.from_u64(1),
+            code_address: Address.from_u64(0x42),
+            origin: Address.from_u64(1),
+            value: blood_u256.ZERO,
+            gas_price: blood_u256.ZERO,
+            calldata: Vec.new<u8>(),
+            code: move code,
+            jumpdests: move jd,
+            blob_hashes: Vec.new<B256>(),
+            gas_limit: 50_000,
+            is_static: true,
+            depth: 0,
+        }
+        assert is_halt(evm.execute_frame(move frame), HaltReason.StackUnderflow)
+    }
+}
+
+// =============================================================================
+// 6. Comprehensive Mutation-Killing Suite (Gas, Types, Crypto, Precompiles,
+//    State, Evm, and Every Opcode Family: Happy-Path, Underflow, OOG, Overflow, Forks)
+// =============================================================================
+
+test "mut_gas_all_formulas_and_boundaries" {
+    assert words_for_bytes(0) == .Some(0)
+    assert words_for_bytes(1) == .Some(1)
+    assert words_for_bytes(32) == .Some(1)
+    assert words_for_bytes(33) == .Some(2)
+    assert words_for_bytes(std.u64.MAX - 31) == .Some(std.u64.MAX / 32)
+    assert words_for_bytes(std.u64.MAX - 30) == .None
+
+    assert memory_cost(0) == .Some(0)
+    assert memory_cost(1) == .Some(3)
+    assert memory_cost(32) == .Some(98) // 96 + 1024/512
+    assert memory_cost(0x1FFF_FFFFu64).is_some()
+    assert memory_cost(0x2000_0000u64) == .None
+
+    assert memory_expansion_cost(4, 9999, 0) == .Some((0, 4))
+    assert memory_expansion_cost(4, std.u64.MAX, 1) == .None
+    assert memory_expansion_cost(4, 0, 128) == .Some((0, 4))
+    assert memory_expansion_cost(1, 32, 32) == .Some((3, 2))
+    assert memory_expansion_cost(0, 0x10_0000_0000u64, 32) == .None
+
+    assert u256_to_u64_opt(blood_u256.U256.from_u64(42)) == .Some(42)
+    assert u256_to_u64_opt(blood_u256.U256.from_limbs(0, 1, 0, 0)) == .None
+    assert u256_to_u64_opt(blood_u256.U256.from_limbs(0, 0, 1, 0)) == .None
+    assert u256_to_u64_opt(blood_u256.U256.from_limbs(0, 0, 0, 1)) == .None
+
+    assert exp_cost(SpecId.Frontier, blood_u256.ZERO) == 10
+    assert exp_cost(SpecId.Frontier, blood_u256.ONE) == 20
+    assert exp_cost(SpecId.Frontier, blood_u256.U256.from_u64(256)) == 30
+    assert exp_cost(SpecId.Constantinople, blood_u256.ONE) == 60
+    assert exp_cost(SpecId.Cancun, blood_u256.U256.from_u64(256)) == 110
+
+    assert keccak256_cost(0) == .Some(30)
+    assert keccak256_cost(32) == .Some(36)
+    assert keccak256_cost(std.u64.MAX - 30) == .None
+    assert copy_word_cost(0) == .Some(0)
+    assert copy_word_cost(33) == .Some(6)
+    assert copy_word_cost(std.u64.MAX - 30) == .None
+    assert log_cost(0, 0) == .Some(375)
+    assert log_cost(2, 10) == .Some(375 + 750 + 80)
+    assert log_cost(4, std.u64.MAX) == .None
+
+    assert sload_cost(SpecId.Frontier, false) == 50
+    assert sload_cost(SpecId.Constantinople, false) == 200
+    assert sload_cost(SpecId.Cancun, true) == 100
+    assert sload_cost(SpecId.Cancun, false) == 2100
+
+    let z: blood_u256.U256 = blood_u256.ZERO
+    let v1: blood_u256.U256 = blood_u256.ONE
+    let v2: blood_u256.U256 = blood_u256.U256.from_u64(2)
+    // Frontier/Constantinople sstore
+    assert sstore_cost(SpecId.Frontier, z, z, v1, false, 100) == .Some((20000, 0i64))
+    assert sstore_cost(SpecId.Frontier, v1, v1, z, false, 100) == .Some((5000, 15000i64))
+    assert sstore_cost(SpecId.Constantinople, v1, v1, v2, false, 100) == .Some((5000, 0i64))
+    // Cancun sstore: sentry, cold/warm, clean/dirty, all refund branches
+    assert sstore_cost(SpecId.Cancun, z, z, v1, true, 2300) == .None
+    assert sstore_cost(SpecId.Cancun, z, z, v1, true, 2301) == .Some((20000, 0i64))
+    assert sstore_cost(SpecId.Cancun, z, z, v1, false, 50_000) == .Some((22100, 0i64))
+    assert sstore_cost(SpecId.Cancun, v1, v1, v1, true, 50_000) == .Some((100, 0i64))
+    assert sstore_cost(SpecId.Cancun, v1, v1, v1, false, 50_000) == .Some((2200, 0i64))
+    assert sstore_cost(SpecId.Cancun, v1, v1, z, true, 50_000) == .Some((2900, 4800i64))
+    assert sstore_cost(SpecId.Cancun, v1, v1, v2, true, 50_000) == .Some((2900, 0i64))
+    // Dirty: orig != 0, cur == 0 -> new != 0 (-4800), plus orig == new (+2800) => -2000
+    assert sstore_cost(SpecId.Cancun, v1, z, v1, true, 50_000) == .Some((100, -2000i64))
+    // Dirty: orig != 0, cur != 0 -> new == 0 (+4800)
+    assert sstore_cost(SpecId.Cancun, v1, v2, z, true, 50_000) == .Some((100, 4800i64))
+    // Dirty: orig == 0, cur != 0 -> new == 0 (+19900)
+    assert sstore_cost(SpecId.Cancun, z, v1, z, true, 50_000) == .Some((100, 19900i64))
+    // Dirty: orig == 0, cur != 0 -> new != 0 (0)
+    assert sstore_cost(SpecId.Cancun, z, v1, v2, true, 50_000) == .Some((100, 0i64))
+
+    assert balance_cost(SpecId.Frontier, false) == 20
+    assert balance_cost(SpecId.Constantinople, false) == 400
+    assert balance_cost(SpecId.Cancun, true) == 100
+    assert balance_cost(SpecId.Cancun, false) == 2600
+    assert extcode_access_cost(SpecId.Frontier, false) == 20
+    assert extcode_access_cost(SpecId.Constantinople, false) == 700
+    assert extcode_access_cost(SpecId.Cancun, true) == 100
+    assert extcode_access_cost(SpecId.Cancun, false) == 2600
+    assert extcodehash_cost(SpecId.Frontier, false) == 20
+    assert extcodehash_cost(SpecId.Constantinople, false) == 400
+    assert extcodehash_cost(SpecId.Cancun, true) == 100
+    assert extcodehash_cost(SpecId.Cancun, false) == 2600
+    assert call_access_cost(SpecId.Frontier, false) == 40
+    assert call_access_cost(SpecId.Constantinople, false) == 700
+    assert call_access_cost(SpecId.Cancun, true) == 100
+    assert call_access_cost(SpecId.Cancun, false) == 2600
+
+    assert call_gas_cap(SpecId.Frontier, 6400) == 6400
+    assert call_gas_cap(SpecId.Constantinople, 6400) == 6300
+    assert call_gas_cap(SpecId.Cancun, 6400) == 6300
+
+    assert create_cost(SpecId.Frontier, false, 64) == .Some(32000)
+    assert create_cost(SpecId.Constantinople, true, 64) == .Some(32012)
+    assert create_cost(SpecId.Cancun, false, 64) == .Some(32004)
+    assert create_cost(SpecId.Cancun, true, 64) == .Some(32016)
+    assert create_cost(SpecId.Cancun, true, std.u64.MAX - 30) == .None
+
+    let al: Vec<AccessListItem> = Vec.new<AccessListItem>()
+    let ks: Vec<blood_u256.U256> = Vec.new<blood_u256.U256>()
+    ks.push(blood_u256.ONE)
+    ks.push(blood_u256.U256.from_u64(2))
+    al.push(AccessListItem { address: Address.from_u64(5), storage_keys: move ks })
+    assert tx_intrinsic_gas(SpecId.Frontier, false, [0u8, 1u8], al) == .Some(21000 + 4 + 68)
+    assert tx_intrinsic_gas(SpecId.Cancun, false, [0u8, 1u8], al) == .Some(21000 + 4 + 16 + 2400 + 3800)
+    assert tx_intrinsic_gas(SpecId.Cancun, true, [1u8, 2u8], []) == .Some(21000 + 32 + 32000 + 2)
+    assert tx_intrinsic_gas(SpecId.Constantinople, true, [1u8], []) == .Some(21000 + 68 + 32000)
+
+    assert cap_refund(SpecId.Cancun, 10000, -100i64) == 0
+    assert cap_refund(SpecId.Cancun, 10000, 0i64) == 0
+    assert cap_refund(SpecId.Cancun, 10000, 500i64) == 500
+    assert cap_refund(SpecId.Cancun, 10000, 5000i64) == 2000
+    assert cap_refund(SpecId.Constantinople, 10000, 6000i64) == 5000
+}
+
+test "mut_types_and_crypto_boundaries" {
+    assert (hex_decode("")?).len() == 0
+    assert (hex_decode("0x")?).len() == 0
+    assert (hex_decode("0X")?).len() == 0
+    let dec: Vec<u8> = hex_decode("0X09aAfF")?
+    assert dec.len() == 3 && dec[0] == 0x09u8 && dec[1] == 0xAAu8 && dec[2] == 0xFFu8
+    assert hex_encode(dec) == "09aaff"
+    assert hex_encode_prefixed(dec) == "0x09aaff"
+
+    // Invalid hex & odd length errors
+    let bad_cases: [str; 8] = ["0x1", "abc", "0x/", "0x:", "0x@", "0xG0", "0x`0", "0xg0"]
+    for i in 0..8 {
+        let ok: bool = try {
+            let _v = hex_decode(bad_cases[i])?
+            true
+        } catch {
+            ParseError.InvalidHex | ParseError.InvalidLength => false
+        }
+        assert !ok
+    }
+
+    let a_hex: str = "0x0102030405060708090a0b0c0d0e0f1011121314"
+    let a: Address = Address.from_hex(a_hex)?
+    assert a.to_hex() == a_hex
+    assert std.text.show(a) == a_hex
+    assert !a.is_zero()
+    assert ZERO_ADDRESS.is_zero()
+    assert Address.from_u256(a.to_u256()) == a
+    let bad_addr: bool = try {
+        let _x = Address.from_bytes([1u8, 2u8])?
+        true
+    } catch {
+        ParseError.InvalidLength | ParseError.InvalidHex => false
+    }
+    assert !bad_addr
+
+    let h_hex: str = "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    let h: B256 = B256.from_hex(h_hex)?
+    assert h.to_hex() == h_hex
+    assert std.text.show(h) == h_hex
+    let bad_b256: bool = try {
+        let _x = B256.from_hex("0x1234")?
+        true
+    } catch {
+        ParseError.InvalidLength | ParseError.InvalidHex => false
+    }
+    assert !bad_b256
+
+    // Multi-block RIPEMD-160 (> 64 bytes and 56-byte padding boundary)
+    let m56: Vec<u8> = Vec.filled<u8>(56, 'a')
+    let r56: [u8; 20] = ripemd160(m56)
+    let m100: Vec<u8> = Vec.filled<u8>(100, 'b')
+    let r100: [u8; 20] = ripemd160(m100)
+    assert hex_encode(r56) != hex_encode(r100)
+    // Official RIPEMD-160 vector for "abcdefghijklmnopqrstuvwxyz"
+    assert hex_encode(ripemd160("abcdefghijklmnopqrstuvwxyz")) == "f71c27109c692c1b56bbdceb5b9d2865b3708dbc"
+    // Official RIPEMD-160 vector for 62-char alphanumeric string (> 56 bytes -> 2 blocks!)
+    assert hex_encode(ripemd160("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")) == "b0e20b6e3116640286ed3a87a5713079b21f5189"
+
+    // Logs hash: empty vs non-empty with topics & data
+    let empty_lh: [u8; 32] = compute_logs_hash([])
+    assert hex_encode_prefixed(empty_lh) == "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347"
+    let ts: Vec<B256> = Vec.new<B256>()
+    ts.push(h)
+    let ld: Vec<u8> = hex_decode("deadbeef")?
+    let logs: Vec<Log> = Vec.new<Log>()
+    logs.push(Log { address: a, topics: move ts, data: move ld })
+    assert compute_logs_hash(logs) != empty_lh
+}
+
+test "mut_precompiles_modexp_knuth_d_eip198_and_ecrecover_edges" {
+    // 1. ModExp Cancun vs Constantinople zero lengths
+    let zeros96: Vec<u8> = Vec.filled<u8>(96, 0u8)
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), zeros96, 199) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), zeros96, 200) {
+        .Ok { gas_used, output } => { assert gas_used == 200 && output.len() == 0 }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Constantinople, Address.from_u64(5), zeros96, 0) {
+        .Ok { gas_used, output } => { assert gas_used == 0 && output.len() == 0 }
+        _ => { assert false }
+    }
+
+    // 2. ModExp EIP-198 all 3 mult_complexity regimes (<=64, 65..=1024, >1024)
+    let g_e1: u64 = modexp_gas(SpecId.Constantinople, blood_u256.U256.from_u64(32), blood_u256.ONE, blood_u256.U256.from_u64(32), blood_u256.ONE) ?? 0
+    assert g_e1 == (32 * 32) / 20 // 51
+    let g_e2: u64 = modexp_gas(SpecId.Constantinople, blood_u256.U256.from_u64(128), blood_u256.ONE, blood_u256.U256.from_u64(128), blood_u256.ONE) ?? 0
+    assert g_e2 == ((128 * 128) / 4 + 96 * 128 - 3072) / 20 // 665
+    let g_e3: u64 = modexp_gas(SpecId.Constantinople, blood_u256.U256.from_u64(1056), blood_u256.ONE, blood_u256.U256.from_u64(1056), blood_u256.ONE) ?? 0
+    assert g_e3 == ((1056 * 1056) / 16 + 480 * 1056 - 199680) / 20 // 18844
+
+    // 3. ModExp Cancun exp_len > 32 & huge base_len rejected by gas_limit < cost (NO 1MiB cap!)
+    let g_c_long: u64 = modexp_gas(SpecId.Cancun, blood_u256.U256.from_u64(64), blood_u256.U256.from_u64(40), blood_u256.U256.from_u64(64), blood_u256.U256.from_u64(0x10)) ?? 0
+    // words=8, mult=64, adj=(40-32)*8 + 4 = 68, gas = 64*68/3 = 1450
+    assert g_c_long == 1450
+    // Huge base_len = 2_000_000 rejected via gas_limit < cost
+    let huge_in: Vec<u8> = Vec.filled<u8>(96, 0u8)
+    huge_in[29] = 0x1Eu8
+    huge_in[30] = 0x84u8
+    huge_in[31] = 0x80u8 // 2_000_000
+    huge_in[95] = 1u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), huge_in, 30_000_000) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+
+    // 4. ModExp: mod_len == 0 with base_len > 0; mod == 0; mod == 1; exp == 0 (big-int); trailing zeros
+    let ml0: Vec<u8> = Vec.filled<u8>(97, 0u8)
+    ml0[31] = 1u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), ml0, 1000) {
+        .Ok { gas_used, output } => { assert gas_used == 200 && output.len() == 0 }
+        _ => { assert false }
+    }
+    // Big-int mod == 1 -> all-zero 40-byte output
+    let mod1_in: Vec<u8> = Vec.filled<u8>(96 + 40 + 1 + 40, 0u8)
+    mod1_in[31] = 40u8
+    mod1_in[63] = 1u8
+    mod1_in[95] = 40u8
+    mod1_in[96 + 39] = 7u8
+    mod1_in[96 + 40] = 5u8
+    mod1_in[96 + 41 + 39] = 1u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), mod1_in, 50_000) {
+        .Ok { output, .. } => { assert output.len() == 40 && output[39] == 0u8 }
+        _ => { assert false }
+    }
+    // Big-int exp == 0 -> output == 1 (40 bytes)
+    let exp0_in: Vec<u8> = Vec.filled<u8>(96 + 40 + 1 + 40, 0u8)
+    exp0_in[31] = 40u8
+    exp0_in[63] = 1u8
+    exp0_in[95] = 40u8
+    exp0_in[96 + 41 + 39] = 7u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), exp0_in, 50_000) {
+        .Ok { output, .. } => { assert output.len() == 40 && output[39] == 1u8 }
+        _ => { assert false }
+    }
+
+    // 5. Knuth D single-limb modulus (`m.len() == 1`) with 40-byte base:
+    // (2^260)^3 mod 97 = (2^260 mod 97)^3 mod 97. Note 2^10=1024=54 mod 97, 2^20=2916=6, 2^40=36, 2^80=1296=35,
+    // 2^160=1225=61, 2^240=61*35=2135=1, 2^260=1*6=6, 6^3=216=22 mod 97!
+    let s1_in: Vec<u8> = Vec.filled<u8>(96 + 40 + 1 + 40, 0u8)
+    s1_in[31] = 40u8
+    s1_in[63] = 1u8
+    s1_in[95] = 40u8
+    s1_in[96 + 7] = 0x10u8 // 2^260
+    s1_in[96 + 40] = 3u8
+    s1_in[96 + 41 + 39] = 97u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), s1_in, 50_000) {
+        .Ok { output, .. } => { assert output.len() == 40 && output[39] == 22u8 && output[38] == 0u8 }
+        _ => { assert false }
+    }
+
+    // 6. Knuth D multi-limb with `shift == 0` (top bit of modulus is 1: `0x80...03`)!
+    // base = m - 2, exp = 3 -> (m - 2)^3 = -8 = m - 8 (mod m)!
+    let s0_in: Vec<u8> = Vec.filled<u8>(96 + 40 + 1 + 40, 0u8)
+    s0_in[31] = 40u8
+    s0_in[63] = 1u8
+    s0_in[95] = 40u8
+    // m = 0x80 00..00 00 09 (top limb = 0x8000_0000_0000_0000 -> clz == 0 -> shift == 0!)
+    s0_in[96] = 0x80u8
+    s0_in[96 + 39] = 7u8 // base = m - 2
+    s0_in[96 + 40] = 3u8 // exp = 3
+    s0_in[96 + 41] = 0x80u8
+    s0_in[96 + 41 + 39] = 9u8 // m
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), s0_in, 50_000) {
+        .Ok { output, .. } => {
+            assert output.len() == 40
+            assert output[0] == 0x80u8
+            assert output[39] == 1u8 // m - 8 = 0x80...01
+        }
+        _ => { assert false }
+    }
+
+    // 7. SHA256, RIPEMD160, Identity, BLAKE2f OOG & error branches
+    match execute_precompile(SpecId.Cancun, Address.from_u64(2), "abc", 71) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, Address.from_u64(3), "abc", 719) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, Address.from_u64(4), "abc", 17) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, Address.from_u64(9), [0u8; 10], 1000) {
+        .Error => {}
+        _ => { assert false }
+    }
+    let b2_oog: Vec<u8> = Vec.filled<u8>(213, 0u8)
+    b2_oog[3] = 10u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(9), b2_oog, 9) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, Address.from_u64(9), b2_oog, 10) {
+        .Ok { gas_used, output } => { assert gas_used == 10 && output.len() == 64 }
+        _ => { assert false }
+    }
+
+    // 8. ecRecover edges: v=28, non-zero byte in v[0..31], r=0, s=0, r>=n, s>=n, non-residue x
+    let ec_bad_vhi: Vec<u8> = Vec.filled<u8>(128, 0u8)
+    ec_bad_vhi[32] = 1u8
+    ec_bad_vhi[63] = 27u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(1), ec_bad_vhi, 3000) {
+        .Ok { output, .. } => { assert output.len() == 0 }
+        _ => { assert false }
+    }
+    let zero32: [u8; 32] = [0u8; 32]
+    assert ecrecover(zero32, 26u8, blood_u256.ONE, blood_u256.ONE).is_none()
+    assert ecrecover(zero32, 27u8, blood_u256.ZERO, blood_u256.ONE).is_none()
+    assert ecrecover(zero32, 27u8, blood_u256.ONE, blood_u256.ZERO).is_none()
+    assert ecrecover(zero32, 27u8, blood_u256.MAX, blood_u256.ONE).is_none()
+    assert ecrecover(zero32, 27u8, blood_u256.ONE, blood_u256.MAX).is_none()
+    // x = 5: 5^3 + 7 = 132 (check non-residue or valid recovery with v=28)
+    let r_v: Vec<u8> = hex_decode("809917aa0f28e37b98adb6f9594b691573c2718f3cb9cc84386aaad7be1fdfcc")?
+    let s_v: Vec<u8> = hex_decode("2939e2052edc6928bedb25a0f54ff89271740e922b74247f358e17e60e42a815")?
+    let h_v: Vec<u8> = hex_decode("456e9aea5e197a1f1af7a3e85a3212fa4049a3ba34c2289b4c860fc0b0c64ef3")?
+    let h32: [u8; 32] = [0u8; 32]
+    for i in 0..32 { h32[i] = h_v[i] }
+    let r256: blood_u256.U256 = blood_u256.U256.from_be_bytes(r_v)?
+    let s256: blood_u256.U256 = blood_u256.U256.from_be_bytes(s_v)?
+    let rec27: [u8; 20] = ecrecover(h32, 27u8, r256, s256) ?? [0u8; 20]
+    let rec28: [u8; 20] = ecrecover(h32, 28u8, r256, s256) ?? [0u8; 20]
+    assert rec27 != rec28
+    assert ecrecover(zero32, 27u8, blood_u256.U256.from_u64(5), blood_u256.ONE).is_none()
+}
+
+test "mut_interpreter_all_opcodes_happy_exact_stack_and_gas" {
+    // Helper: run bytecode and assert exact output u64 & exact gas_used.
+    // 1. All arithmetic & bitwise ops with exact minimum stack depth (sp == 2 or 3 or 1):
+    // ADD: PUSH1 3 (3) PUSH1 4 (3) ADD (3) PUSH0 (2) MSTORE (3+3) PUSH1 32 (3) PUSH0 (2) RETURN (0) = 22
+    let r_add = run_bytecode(SpecId.Cancun, hex_decode("60036004015f5260205ff3")?, [], 1000)
+    assert is_success(r_add) && r_add.gas_used == 22
+    assert blood_u256.U256.from_be_bytes(unwrap_success_output(r_add))? == blood_u256.U256.from_u64(7)
+
+    // MUL, SUB, DIV, SDIV, MOD, SMOD, EXP, SIGNEXTEND
+    let r_mul = run_bytecode(SpecId.Cancun, hex_decode("60066007025f5260205ff3")?, [], 1000)
+    assert is_success(r_mul) && r_mul.gas_used == 24 && blood_u256.U256.from_be_bytes(unwrap_success_output(r_mul))? == blood_u256.U256.from_u64(42)
+    let r_sub = run_bytecode(SpecId.Cancun, hex_decode("6003600a035f5260205ff3")?, [], 1000)
+    assert is_success(r_sub) && r_sub.gas_used == 22 && blood_u256.U256.from_be_bytes(unwrap_success_output(r_sub))? == blood_u256.U256.from_u64(7)
+    let r_div = run_bytecode(SpecId.Cancun, hex_decode("60056019045f5260205ff3")?, [], 1000)
+    assert is_success(r_div) && r_div.gas_used == 24 && blood_u256.U256.from_be_bytes(unwrap_success_output(r_div))? == blood_u256.U256.from_u64(5)
+    let r_sdiv = run_bytecode(SpecId.Cancun, hex_decode("60026009055f5260205ff3")?, [], 1000)
+    assert is_success(r_sdiv) && r_sdiv.gas_used == 24 && blood_u256.U256.from_be_bytes(unwrap_success_output(r_sdiv))? == blood_u256.U256.from_u64(4)
+    let r_mod = run_bytecode(SpecId.Cancun, hex_decode("6005601b065f5260205ff3")?, [], 1000)
+    assert is_success(r_mod) && r_mod.gas_used == 24 && blood_u256.U256.from_be_bytes(unwrap_success_output(r_mod))? == blood_u256.U256.from_u64(2)
+    let r_smod = run_bytecode(SpecId.Cancun, hex_decode("6005601b075f5260205ff3")?, [], 1000)
+    assert is_success(r_smod) && r_smod.gas_used == 24 && blood_u256.U256.from_be_bytes(unwrap_success_output(r_smod))? == blood_u256.U256.from_u64(2)
+    let r_addm = run_bytecode(SpecId.Cancun, hex_decode("600560046003085f5260205ff3")?, [], 1000)
+    assert is_success(r_addm) && r_addm.gas_used == 30 && blood_u256.U256.from_be_bytes(unwrap_success_output(r_addm))? == blood_u256.U256.from_u64(2)
+    let r_mulm = run_bytecode(SpecId.Cancun, hex_decode("600560046003095f5260205ff3")?, [], 1000)
+    assert is_success(r_mulm) && r_mulm.gas_used == 30 && blood_u256.U256.from_be_bytes(unwrap_success_output(r_mulm))? == blood_u256.U256.from_u64(2)
+    let r_exp = run_bytecode(SpecId.Cancun, hex_decode("600360020a5f5260205ff3")?, [], 1000)
+    assert is_success(r_exp) && r_exp.gas_used == 79 && blood_u256.U256.from_be_bytes(unwrap_success_output(r_exp))? == blood_u256.U256.from_u64(8)
+    let r_sext = run_bytecode(SpecId.Cancun, hex_decode("60ff5f0b5f5260205ff3")?, [], 1000)
+    assert is_success(r_sext) && r_sext.gas_used == 23 && blood_u256.U256.from_be_bytes(unwrap_success_output(r_sext))? == blood_u256.MAX
+
+    // Comparisons & Bitwise: LT, GT, SLT, SGT, EQ, ISZERO, AND, OR, XOR, NOT, BYTE (normal & >u64::MAX), SHL, SHR, SAR
+    let r_lt = run_bytecode(SpecId.Cancun, hex_decode("60056003105f5260205ff3")?, [], 1000)
+    assert is_success(r_lt) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_lt))? == blood_u256.ONE
+    let r_lt0 = run_bytecode(SpecId.Cancun, hex_decode("60036005105f5260205ff3")?, [], 1000)
+    assert is_success(r_lt0) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_lt0))?.is_zero()
+    let r_gt = run_bytecode(SpecId.Cancun, hex_decode("60036005115f5260205ff3")?, [], 1000)
+    assert is_success(r_gt) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_gt))? == blood_u256.ONE
+    let r_gt0 = run_bytecode(SpecId.Cancun, hex_decode("60056003115f5260205ff3")?, [], 1000)
+    assert is_success(r_gt0) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_gt0))?.is_zero()
+    let r_slt = run_bytecode(SpecId.Cancun, hex_decode("60015f19125f5260205ff3")?, [], 1000) // -1 < 1
+    assert is_success(r_slt) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_slt))? == blood_u256.ONE
+    let r_sgt = run_bytecode(SpecId.Cancun, hex_decode("5f196001135f5260205ff3")?, [], 1000) // 1 > -1
+    assert is_success(r_sgt) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_sgt))? == blood_u256.ONE
+    let r_eq1 = run_bytecode(SpecId.Cancun, hex_decode("60056005145f5260205ff3")?, [], 1000)
+    assert is_success(r_eq1) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_eq1))? == blood_u256.ONE
+    let r_eq0 = run_bytecode(SpecId.Cancun, hex_decode("60056006145f5260205ff3")?, [], 1000)
+    assert is_success(r_eq0) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_eq0))?.is_zero()
+    let r_and = run_bytecode(SpecId.Cancun, hex_decode("600f6033165f5260205ff3")?, [], 1000)
+    assert is_success(r_and) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_and))? == blood_u256.U256.from_u64(3)
+    let r_or = run_bytecode(SpecId.Cancun, hex_decode("600f6030175f5260205ff3")?, [], 1000)
+    assert is_success(r_or) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_or))? == blood_u256.U256.from_u64(0x3f)
+    let r_xor = run_bytecode(SpecId.Cancun, hex_decode("600f6033185f5260205ff3")?, [], 1000)
+    assert is_success(r_xor) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_xor))? == blood_u256.U256.from_u64(0x3c)
+    let r_byte = run_bytecode(SpecId.Cancun, hex_decode("60ab601f1a5f5260205ff3")?, [], 1000)
+    assert is_success(r_byte) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_byte))? == blood_u256.U256.from_u64(0xab)
+    // BYTE with index = 2^64 (high limb set) -> must return 0!
+    let r_byte_hi = run_bytecode(SpecId.Cancun, hex_decode("60ab680100000000000000001a5f5260205ff3")?, [], 1000)
+    assert is_success(r_byte_hi) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_byte_hi))?.is_zero()
+    let r_shl = run_bytecode(SpecId.Cancun, hex_decode("600360041b5f5260205ff3")?, [], 1000)
+    assert is_success(r_shl) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_shl))? == blood_u256.U256.from_u64(48)
+    let r_shr = run_bytecode(SpecId.Cancun, hex_decode("603060041c5f5260205ff3")?, [], 1000)
+    assert is_success(r_shr) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_shr))? == blood_u256.U256.from_u64(3)
+    let r_sar = run_bytecode(SpecId.Cancun, hex_decode("5f1960041d5f5260205ff3")?, [], 1000)
+    assert is_success(r_sar) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_sar))? == blood_u256.MAX
+
+    // KECCAK256 of empty slice (sz == 0)
+    let r_kec0 = run_bytecode(SpecId.Cancun, hex_decode("5f5f205f5260205ff3")?, [], 1000)
+    assert is_success(r_kec0) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_kec0))? == EMPTY_CODE_HASH.value
+
+    // Environmental & Block opcodes: ADDRESS..BLOBBASEFEE + PC, MSIZE, GAS, MLOAD, MCOPY overlap
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    evm.block.coinbase = Address.from_u64(0x111)
+    evm.block.timestamp = blood_u256.U256.from_u64(222)
+    evm.block.number = blood_u256.U256.from_u64(300)
+    evm.block.prevrandao = blood_u256.U256.from_u64(444)
+    evm.block.gas_limit = blood_u256.U256.from_u64(555)
+    evm.block.chain_id = blood_u256.U256.from_u64(666)
+    evm.block.basefee = blood_u256.U256.from_u64(777)
+    evm.block.blob_basefee = blood_u256.U256.from_u64(888)
+    evm.block.block_hashes.insert(299, B256.from_u256(blood_u256.U256.from_u64(0xBEEF)))
+    let target: Address = Address.from_u64(0x42)
+    evm.state.set_account(target, blood_u256.U256.from_u64(999), 0, [0x01u8, 0x02u8])
+
+    // Single bytecode exercising ADDRESS, ORIGIN, CALLER, CALLVALUE, CALLDATASIZE, CODESIZE, GASPRICE,
+    // EXTCODESIZE, EXTCODEHASH, BLOCKHASH(299, 300, 43), COINBASE, TIMESTAMP, NUMBER, PREVRANDAO,
+    // GASLIMIT, CHAINID, SELFBALANCE, BASEFEE, BLOBBASEFEE, PC, MSIZE, GAS, MLOAD, CALLDATACOPY, CODECOPY, EXTCODECOPY
+    let env_code: Vec<u8> = hex_decode("3050325033503450365038503a5060423b5060423f5061012b405061012c4050602b4050415042504350445045504650475048504a50585059505a5060045f5f3760045f60203960045f604060423c5f515000")?
+    evm.state.set_account(target, blood_u256.U256.from_u64(999), 0, env_code)
+    let cd: Vec<u8> = hex_decode("aabbccdd")?
+    let f_env: CallFrame = CallFrame {
+        address: target,
+        caller: Address.from_u64(1),
+        code_address: target,
+        origin: Address.from_u64(2),
+        value: blood_u256.U256.from_u64(10),
+        gas_price: blood_u256.U256.from_u64(20),
+        calldata: move cd,
+        code: move env_code,
+        jumpdests: analyze_jumpdests(evm.state.copy_code(target)),
+        blob_hashes: Vec.new<B256>(),
+        gas_limit: 500_000,
+        is_static: false,
+        depth: 0,
+    }
+    let r_env: ExecutionResult = evm.execute_frame(move f_env)
+    assert is_success(r_env)
+
+    // MCOPY overlap both directions (dst < src AND dst > src) + sz == 0
+    // MSTORE(0, 0x01020304..), MCOPY(dst=1, src=0, sz=4), MCOPY(dst=0, src=1, sz=4), MCOPY(dst=0, src=0, sz=0)
+    let mcopy_code: Vec<u8> = hex_decode("63112233445f526004601c601d5e6004601d601c5e5f5f5f5e6004601cf3")?
+    let r_mc = run_bytecode(SpecId.Cancun, mcopy_code, [], 100_000)
+    assert is_success(r_mc) && hex_encode(unwrap_success_output(r_mc)) == "11223344"
+
+    // Invalid jump into PUSH immediate (0x5b inside PUSH1 0x5b) -> InvalidJump!
+    let bad_jd: Vec<u8> = hex_decode("605b600156")?
+    assert is_halt(run_bytecode(SpecId.Cancun, bad_jd, [], 10_000), HaltReason.InvalidJump)
+    // JUMPI false branch vs true invalid branch
+    let ji_bad: Vec<u8> = hex_decode("600160ff57")?
+    assert is_halt(run_bytecode(SpecId.Cancun, ji_bad, [], 10_000), HaltReason.InvalidJump)
+    let ji_huge: Vec<u8> = hex_decode("60017fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff57")?
+    assert is_halt(run_bytecode(SpecId.Cancun, ji_huge, [], 10_000), HaltReason.InvalidJump)
+    // Truncated PUSH32 at end of code (zero-padded)
+    let push_trunc: Vec<u8> = hex_decode("7f0102")?
+    assert is_success(run_bytecode(SpecId.Cancun, push_trunc, [], 10_000))
+    // Unassigned opcode 0x0c -> InvalidOpcode
+    assert is_halt(run_bytecode(SpecId.Cancun, [0x0Cu8], [], 10_000), HaltReason.InvalidOpcode)
+
+    // LOG0..LOG4
+    let log_all: Vec<u8> = hex_decode("5f5fa05f5f5fa15f5f5f5fa25f5f5f5f5fa35f5f5f5f5f5fa400")?
+    let r_logs = run_bytecode(SpecId.Cancun, log_all, [], 100_000)
+    assert is_success(r_logs) && r_logs.logs.len() == 5
+    assert r_logs.logs[4].topics.len() == 4
+}
+
+test "mut_interpreter_every_opcode_underflow_oog_overflow_and_forks" {
+    // 1. Stack underflow on every stack-consuming opcode (sp == need - 1)!
+    let ops_1: [u8; 16] = [
+        0x15u8, 0x19u8, 0x31u8, 0x35u8, 0x3Bu8, 0x3Fu8, 0x40u8, 0x49u8,
+        0x50u8, 0x51u8, 0x54u8, 0x56u8, 0x5Cu8, 0x80u8, 0xFFu8, 0x8Fu8,
+    ]
+    for i in 0..16 {
+        let res = run_bytecode(SpecId.Cancun, [ops_1[i]], [], 100_000)
+        assert is_halt(res, HaltReason.StackUnderflow)
+    }
+    let ops_2: [u8; 32] = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x0Au8,
+        0x0Bu8, 0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x16u8, 0x17u8,
+        0x18u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x20u8, 0x52u8, 0x53u8,
+        0x55u8, 0x57u8, 0x5Du8, 0x90u8, 0xA0u8, 0xF3u8, 0xFDu8, 0x9Fu8,
+    ]
+    for i in 0..32 {
+        // Push 1 item -> sp == 1 < 2 -> StackUnderflow!
+        let res = run_bytecode(SpecId.Cancun, [0x5Fu8, ops_2[i]], [], 100_000)
+        assert is_halt(res, HaltReason.StackUnderflow)
+    }
+    let ops_3: [u8; 8] = [0x08u8, 0x09u8, 0x37u8, 0x39u8, 0x3Eu8, 0x5Eu8, 0xA1u8, 0xF0u8]
+    for i in 0..8 {
+        // Push 2 items -> sp == 2 < 3 -> StackUnderflow!
+        let res = run_bytecode(SpecId.Cancun, [0x5Fu8, 0x5Fu8, ops_3[i]], [], 100_000)
+        assert is_halt(res, HaltReason.StackUnderflow)
+    }
+    let ops_4: [u8; 3] = [0x3Cu8, 0xA2u8, 0xF5u8]
+    for i in 0..3 {
+        let res = run_bytecode(SpecId.Cancun, [0x5Fu8, 0x5Fu8, 0x5Fu8, ops_4[i]], [], 100_000)
+        assert is_halt(res, HaltReason.StackUnderflow)
+    }
+    // CALL/CALLCODE (need 7, give 6), DELEGATECALL/STATICCALL (need 6, give 5)
+    assert is_halt(run_bytecode(SpecId.Cancun, [0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0xF1u8], [], 100_000), HaltReason.StackUnderflow)
+    assert is_halt(run_bytecode(SpecId.Cancun, [0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0xF2u8], [], 100_000), HaltReason.StackUnderflow)
+    assert is_halt(run_bytecode(SpecId.Cancun, [0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0xF4u8], [], 100_000), HaltReason.StackUnderflow)
+    assert is_halt(run_bytecode(SpecId.Cancun, [0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0xFAu8], [], 100_000), HaltReason.StackUnderflow)
+
+    // 2. Stack overflow (sp == 1024) on every pushing opcode!
+    // Tight loop pushing 1024 zeros: PUSH2 1024 -> JUMPDEST DUP1 ISZERO PUSH1 exit JUMPI PUSH1 1 SWAP1 SUB PUSH0 SWAP1 PUSH1 loop JUMP JUMPDEST POP
+    // Even simpler: 1024 PUSH0 bytes + target op! Only 1025 bytes, runs in microseconds!
+    let push_ops: [u8; 23] = [
+        0x30u8, 0x32u8, 0x33u8, 0x34u8, 0x36u8, 0x38u8, 0x3Au8, 0x3Du8,
+        0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+        0x4Au8, 0x58u8, 0x59u8, 0x5Au8, 0x5Fu8, 0x60u8, 0x80u8,
+    ]
+    let base1024: Vec<u8> = Vec.filled<u8>(1026, 0x5Fu8)
+    for i in 0..23 {
+        base1024[1024] = push_ops[i]
+        base1024[1025] = 0x00u8
+        let res = run_bytecode(SpecId.Cancun, base1024, [], 100_000)
+        assert is_halt(res, HaltReason.StackOverflow)
+    }
+
+    // 3. Exact OOG on every opcode (gas_limit = setup_gas + op_gas - 1 -> OutOfGas!)
+    let zero_arg_oog: [u8; 22] = [
+        0x30u8, 0x32u8, 0x33u8, 0x34u8, 0x36u8, 0x38u8, 0x3Au8, 0x3Du8,
+        0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+        0x4Au8, 0x58u8, 0x59u8, 0x5Au8, 0x5Bu8, 0x5Fu8,
+    ]
+    for i in 0..22 {
+        assert is_halt(run_bytecode(SpecId.Cancun, [zero_arg_oog[i]], [], 0), HaltReason.OutOfGas)
+    }
+    assert is_halt(run_bytecode(SpecId.Cancun, [0x60u8, 0x01u8], [], 2), HaltReason.OutOfGas)
+    // 1-arg ops after PUSH0 (cost 2): gas = 2 -> OOG on the op itself!
+    let one_arg_oog: [u8; 15] = [
+        0x15u8, 0x19u8, 0x31u8, 0x35u8, 0x3Bu8, 0x3Fu8, 0x40u8, 0x49u8,
+        0x50u8, 0x51u8, 0x54u8, 0x56u8, 0x5Cu8, 0x80u8, 0xFFu8,
+    ]
+    for i in 0..15 {
+        assert is_halt(run_bytecode(SpecId.Cancun, [0x5Fu8, one_arg_oog[i]], [], 2), HaltReason.OutOfGas)
+    }
+    // 2-arg ops after PUSH0 PUSH0 (cost 4): gas = 4 -> OOG on the op itself!
+    let two_arg_oog: [u8; 29] = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x0Au8,
+        0x0Bu8, 0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x16u8, 0x17u8,
+        0x18u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x20u8, 0x52u8, 0x53u8,
+        0x55u8, 0x57u8, 0x5Du8, 0x90u8, 0xA0u8,
+    ]
+    for i in 0..29 {
+        assert is_halt(run_bytecode(SpecId.Cancun, [0x5Fu8, 0x5Fu8, two_arg_oog[i]], [], 4), HaltReason.OutOfGas)
+    }
+    // 3-arg ops after PUSH0 x3 (cost 6): gas = 6 -> OOG!
+    let three_arg_oog: [u8; 7] = [0x08u8, 0x09u8, 0x37u8, 0x39u8, 0x3Eu8, 0x5Eu8, 0xF0u8]
+    for i in 0..7 {
+        assert is_halt(run_bytecode(SpecId.Cancun, [0x5Fu8, 0x5Fu8, 0x5Fu8, three_arg_oog[i]], [], 6), HaltReason.OutOfGas)
+    }
+    // EXTCODECOPY (4 args), CREATE2 (4 args), CALL (7 args) OOG
+    assert is_halt(run_bytecode(SpecId.Cancun, [0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0x3Cu8], [], 8), HaltReason.OutOfGas)
+    assert is_halt(run_bytecode(SpecId.Cancun, [0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0xF5u8], [], 8), HaltReason.OutOfGas)
+    assert is_halt(run_bytecode(SpecId.Cancun, [0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0x5Fu8, 0xF1u8], [], 14), HaltReason.OutOfGas)
+
+    // 4. Fork gates: Frontier rejects Constantinople/Byzantium/Cancun ops; Constantinople rejects Cancun ops
+    let frontier_invalid: [u8; 19] = [
+        0x1Bu8, 0x1Cu8, 0x1Du8, 0x3Du8, 0x3Eu8, 0x3Fu8, 0x46u8, 0x47u8,
+        0x48u8, 0x49u8, 0x4Au8, 0x5Cu8, 0x5Du8, 0x5Eu8, 0x5Fu8, 0xF4u8,
+        0xF5u8, 0xFAu8, 0xFDu8,
+    ]
+    for i in 0..19 {
+        assert is_halt(run_bytecode(SpecId.Frontier, [frontier_invalid[i]], [], 100_000), HaltReason.InvalidOpcode)
+    }
+    let const_invalid: [u8; 9] = [0x46u8, 0x47u8, 0x48u8, 0x49u8, 0x4Au8, 0x5Cu8, 0x5Du8, 0x5Eu8, 0x5Fu8]
+    for i in 0..9 {
+        assert is_halt(run_bytecode(SpecId.Constantinople, [const_invalid[i]], [], 100_000), HaltReason.InvalidOpcode)
+    }
+}
+
+test "mut_interpreter_calls_create_returndata_and_selfdestruct_edges" {
+    // 1. RETURNDATASIZE + RETURNDATACOPY valid and out-of-bounds OOG!
+    // Callee 0x99 returns 4 bytes 0x11223344: PUSH4 0x11223344 PUSH0 MSTORE PUSH1 4 PUSH1 28 RETURN
+    let callee: Vec<u8> = hex_decode("63112233445f526004601cf3")?
+    // Caller calls 0x99, checks RETURNDATASIZE == 4, RETURNDATACOPY(0, 0, 4), returns 4 bytes
+    let caller_ok: Vec<u8> = hex_decode("5f5f5f5f5f6099612710f1503d5f5f3e60045ff3")?
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    let sender: Address = Address.from_u64(1)
+    let c_addr: Address = Address.from_u64(0x42)
+    evm.state.set_account(c_addr, blood_u256.U256.from_u64(1000), 0, caller_ok)
+    evm.state.set_account(Address.from_u64(0x99), blood_u256.ZERO, 0, callee)
+    let r_rd = evm.transact_readonly(make_tx(sender, .Some(c_addr), [], 0))
+    assert is_success(r_rd) && hex_encode(unwrap_success_output(r_rd)) == "11223344"
+
+    // RETURNDATACOPY out-of-bounds (sz = 5 > 4) -> OutOfGas!
+    let caller_oob: Vec<u8> = hex_decode("5f5f5f5f5f6099612710f15060055f5f3e")?
+    evm.state.set_account(c_addr, blood_u256.U256.from_u64(1000), 0, caller_oob)
+    assert is_halt(evm.transact_readonly(make_tx(sender, .Some(c_addr), [], 0)), HaltReason.OutOfGas)
+
+    // 2. CALLCODE executes callee code in caller's storage context!
+    // Callee 0x98: PUSH1 0x77 PUSH0 SSTORE STOP
+    let cc_callee: Vec<u8> = hex_decode("60775f5500")?
+    // Caller: CALLCODE(40000, 0x98, 0, 0, 0, 0, 0)
+    let cc_caller: Vec<u8> = hex_decode("5f5f5f5f5f6098619c40f25f5260205ff3")?
+    evm.state.set_account(c_addr, blood_u256.U256.from_u64(1000), 0, cc_caller)
+    evm.state.set_account(Address.from_u64(0x98), blood_u256.ZERO, 0, cc_callee)
+    let r_cc = evm.transact(make_tx(sender, .Some(c_addr), [], 0))
+    assert is_success(r_cc)
+    assert evm.state.sload(c_addr, blood_u256.ZERO) == blood_u256.U256.from_u64(0x77)
+    assert evm.state.sload(Address.from_u64(0x98), blood_u256.ZERO).is_zero()
+
+    // 3. CALL with insufficient balance pushes 0 without halting parent, and CALL to empty EOA pushes 1!
+    // CALL(5000, 0xdead, val=5000, 0,0,0,0) when caller has 1000 -> pushes 0
+    let ins_bal: Vec<u8> = hex_decode("5f5f5f5f61138861dead611388f15f5260205ff3")?
+    evm.state.set_account(c_addr, blood_u256.U256.from_u64(1000), 0, ins_bal)
+    let r_ib = evm.transact_readonly(make_tx(sender, .Some(c_addr), [], 1))
+    assert is_success(r_ib) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_ib))?.is_zero()
+
+    // CALL with value > 0 inside STATICCALL -> CallNotAllowedInsideStatic!
+    let sc_val: Vec<u8> = hex_decode("5f5f5f5f600161dead611388f1")?
+    let f_sc: CallFrame = CallFrame {
+        address: c_addr,
+        caller: sender,
+        code_address: c_addr,
+        origin: sender,
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: Vec.new<u8>(),
+        code: move sc_val,
+        jumpdests: Vec.new<u8>(),
+        blob_hashes: Vec.new<B256>(),
+        gas_limit: 50_000,
+        is_static: true,
+        depth: 0,
+    }
+    assert is_halt(evm.execute_frame(move f_sc), HaltReason.CallNotAllowedInsideStatic)
+
+    // 4. CALL to precompile 0x04 (Identity) from inside bytecode -> copies output to ret buffer!
+    // MSTORE(0, 0x11223344), CALL(10000, 0x04, 0, 28, 4, 32, 4) -> RETURN(32, 4)
+    let call_id: Vec<u8> = hex_decode("63112233445f52600460206004601c5f6004612710f15060046020f3")?
+    let r_id = run_bytecode(SpecId.Cancun, call_id, [], 100_000)
+    assert is_success(r_id) && hex_encode(unwrap_success_output(r_id)) == "11223344"
+
+    // 5. CREATE from contract: insufficient balance -> pushes 0; collision -> pushes 0; reverting initcode -> pushes 0 & sets returndata!
+    let create_ib: Vec<u8> = hex_decode("5f5f611388f05f5260205ff3")? // CREATE(val=5000, 0, 0) with 0 bal
+    let r_cib = run_bytecode(SpecId.Cancun, create_ib, [], 200_000)
+    assert is_success(r_cib) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_cib))?.is_zero()
+
+    // CREATE initcode that reverts with 0xaa: PUSH1 0xaa PUSH0 MSTORE8 PUSH1 1 PUSH0 REVERT (8 bytes: 60aa5f5360015ffd)
+    let create_rev: Vec<u8> = hex_decode("6760aa5f5360015ffd5f52600860185ff0503d5f5f3e60015ff3")?
+    let r_crev = run_bytecode(SpecId.Cancun, create_rev, [], 200_000)
+    assert is_success(r_crev) && hex_encode(unwrap_success_output(r_crev)) == "aa"
+
+    // 6. SELFDESTRUCT to self: pre-Cancun (Constantinople) burns balance & refunds 24000; Cancun created-in-tx burns balance!
+    let sd_self: Vec<u8> = hex_decode("30ff")? // ADDRESS SELFDESTRUCT
+    let evm_sd: Evm = Evm.new(SpecId.Constantinople)
+    let sd_addr: Address = Address.from_u64(0xCC)
+    evm_sd.state.set_account(sd_addr, blood_u256.U256.from_u64(500), 1, sd_self)
+    let r_sd = evm_sd.transact(make_tx(sender, .Some(sd_addr), [], 0))
+    assert is_success(r_sd)
+    assert r_sd.gas_refunded > 0
+    assert evm_sd.state.balance_of(sd_addr).is_zero()
+    assert evm_sd.state.code_len(sd_addr) == 0
+
+    // Cancun: pre-existing contract selfdestructing to self does NOT burn balance!
+    let evm_sd2: Evm = Evm.new(SpecId.Cancun)
+    evm_sd2.state.set_account(sd_addr, blood_u256.U256.from_u64(500), 1, sd_self)
+    let r_sd2 = evm_sd2.transact(make_tx(sender, .Some(sd_addr), [], 0))
+    assert is_success(r_sd2)
+    assert evm_sd2.state.balance_of(sd_addr) == blood_u256.U256.from_u64(500)
+    assert evm_sd2.state.code_len(sd_addr) == 2
+
+    // 7. WorldState direct edge cases: transfer self, revert every journal entry, Frontier CALL gas > gas_left OOG
+    let ws: WorldState = WorldState.new()
+    let a1: Address = Address.from_u64(10)
+    let a2: Address = Address.from_u64(11)
+    ws.set_account(a1, blood_u256.U256.from_u64(100), 1, [0x00u8])
+    let cp: Checkpoint = ws.checkpoint()
+    assert ws.transfer(a1, a1, blood_u256.U256.from_u64(50))
+    assert ws.balance_of(a1) == blood_u256.U256.from_u64(100)
+    assert !ws.transfer(a1, a2, blood_u256.U256.from_u64(200))
+    ws.sstore(a1, blood_u256.ONE, blood_u256.U256.from_u64(99))
+    ws.sstore(a1, blood_u256.ONE, blood_u256.U256.from_u64(99)) // no-op
+    ws.sstore(a1, blood_u256.ONE, blood_u256.ZERO)
+    ws.tstore(a1, blood_u256.ONE, blood_u256.U256.from_u64(77))
+    ws.tstore(a1, blood_u256.ONE, blood_u256.ZERO)
+    let _w1 = ws.warm_address(a2)
+    assert ws.warm_address(a2)
+    let _ws1 = ws.warm_storage_slot(a1, blood_u256.ONE)
+    assert ws.warm_storage_slot(a1, blood_u256.ONE)
+    ws.deploy_code(a2, [0x60u8, 0x01u8])
+    ws.mark_selfdestruct(a2)
+    ws.zero_balance(a1)
+    ws.revert(cp)
+    assert ws.balance_of(a1) == blood_u256.U256.from_u64(100)
+    assert ws.code_len(a2) == 0
+    assert !ws.warm_addresses.contains(a2)
+    assert !ws.selfdestructs.contains(a2)
+
+    // Frontier CALL asking for more gas than gas_left -> OutOfGas (no EIP-150 63/64 cap!)
+    let f_call_oog: Vec<u8> = hex_decode("600060006000600060006099620f4240f1")? // gas=1_000_000
+    assert is_halt(run_bytecode(SpecId.Frontier, f_call_oog, [], 50_000), HaltReason.OutOfGas)
+}
+
+// =============================================================================
+// 7. Pass-2 Targeted Survivor Killers (Types, Evm, Crypto, State, Gas,
+//    Precompiles, and Interpreter Stack/Boundary Precision)
+// =============================================================================
+
+test "mut_p2_types_evm_crypto_gas_state_survivors" {
+    // types.blood: is_zero each limb independently
+    assert !Address { hi: 1u32, mid: 0, lo: 0 }.is_zero()
+    assert !Address { hi: 0u32, mid: 1, lo: 0 }.is_zero()
+    assert !Address { hi: 0u32, mid: 0, lo: 1 }.is_zero()
+
+    // crypto.blood: direct blake2f_compress guards + load_be32 byte-1 non-zero
+    assert blake2f_compress([0u8; 10]).is_none()
+    let b2_badf: Vec<u8> = Vec.filled<u8>(213, 0u8)
+    b2_badf[212] = 2u8
+    assert blake2f_compress(b2_badf).is_none()
+    let b2_r256: Vec<u8> = Vec.filled<u8>(213, 0u8)
+    b2_r256[2] = 1u8 // 256 rounds (b[1]==0, b[2]==1)
+    b2_r256[68] = 0x42u8
+    let b2_r0: Vec<u8> = Vec.filled<u8>(213, 0u8)
+    b2_r0[68] = 0x42u8
+    let d256: [u8; 64] = blake2f_compress(b2_r256) ?? [0u8; 64]
+    let d0: [u8; 64] = blake2f_compress(b2_r0) ?? [0u8; 64]
+    assert hex_encode(d256) != hex_encode(d0)
+    // Also verify b[1] != 0 produces different digest from b[2] != 0 (kills off+1 -> off+2 in load_be32!)
+    let b2_r_b1: Vec<u8> = Vec.filled<u8>(213, 0u8)
+    b2_r_b1[2] = 1u8
+    b2_r_b1[3] = 1u8 // 257 rounds
+    b2_r_b1[68] = 0x42u8
+    let d257: [u8; 64] = blake2f_compress(b2_r_b1) ?? [0u8; 64]
+    assert hex_encode(d257) != hex_encode(d256)
+
+    // evm.blood: exact boundaries MAX_INITCODE_SIZE (49152 vs 49153), exact intrinsic gas (21000),
+    // MAX_CODE_SIZE (24576 vs 24577), exact deposit_gas boundary
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    let sender: Address = Address.from_u64(0x5555)
+    let target: Address = Address.from_u64(0x6666)
+    // Exact gas_limit == intrinsic (21000) succeeds!
+    let t_exact: TxEnv = make_tx(sender, .Some(target), [], 0)
+    t_exact.gas_limit = 21_000
+    assert is_success(evm.transact_readonly(move t_exact))
+
+    // Top-level CREATE initcode == MAX_INITCODE_SIZE + 1 (49153) -> CreateInitCodeSizeLimit
+    let init_too_big: Vec<u8> = Vec.filled<u8>(MAX_INITCODE_SIZE + 1, 0u8)
+    let t_ib: TxEnv = make_tx(sender, .None, init_too_big, 0)
+    t_ib.gas_limit = 2_000_000
+    assert is_halt(evm.transact_readonly(move t_ib), HaltReason.CreateInitCodeSizeLimit)
+
+    // Top-level CREATE initcode == MAX_INITCODE_SIZE (49152, all STOP) -> succeeds!
+    let init_exact: Vec<u8> = Vec.filled<u8>(MAX_INITCODE_SIZE, 0u8)
+    let t_ie: TxEnv = make_tx(sender, .None, init_exact, 0)
+    t_ie.gas_limit = 2_000_000
+    assert is_success(evm.transact_readonly(move t_ie))
+
+    // Top-level CREATE deploying exactly MAX_CODE_SIZE (24576): PUSH2 0x6000 PUSH0 RETURN (6160005ff3)
+    let dep_exact: Vec<u8> = hex_decode("6160005ff3")?
+    let t_de: TxEnv = make_tx(sender, .None, dep_exact, 0)
+    t_de.gas_limit = 6_000_000
+    assert is_success(evm.transact_readonly(move t_de))
+
+    // Top-level CREATE deploying MAX_CODE_SIZE + 1 (24577): PUSH2 0x6001 PUSH0 RETURN (6160015ff3) -> CreateContractSizeLimit
+    let dep_over: Vec<u8> = hex_decode("6160015ff3")?
+    let t_do: TxEnv = make_tx(sender, .None, dep_over, 0)
+    t_do.gas_limit = 6_000_000
+    assert is_halt(evm.transact_readonly(move t_do), HaltReason.CreateContractSizeLimit)
+
+    // Top-level CREATE with exact deposit_gas remaining: PUSH1 1 PUSH0 RETURN (60015ff3, 4 non-zero bytes)
+    // intrinsic = 21000 + 32000 + 4*16 + 2 = 53066; exec = PUSH1(3) + PUSH0(2) + mem(3) = 8; deposit = 200 -> total 53274!
+    let dep1: Vec<u8> = hex_decode("60015ff3")?
+    let t_d_exact: TxEnv = make_tx(sender, .None, dep1, 0)
+    t_d_exact.gas_limit = 53_274
+    assert is_success(evm.transact_readonly(move t_d_exact))
+    let t_d_short: TxEnv = make_tx(sender, .None, dep1, 0)
+    t_d_short.gas_limit = 53_273
+    assert is_halt(evm.transact_readonly(move t_d_short), HaltReason.OutOfGas)
+
+    // gas.blood exact overflow boundary checks (max valid vs max + 1)
+    let l_max_s: u64 = (std.u64.MAX - GAS_LOG) / GAS_LOG_BYTE
+    assert log_cost(0, l_max_s).is_some()
+    assert log_cost(0, l_max_s + 1).is_none()
+    assert memory_expansion_cost(0, std.u64.MAX - 1, 1).is_none()
+    assert memory_expansion_cost(1, 0, 32) == .Some((0, 1))
+    assert cap_refund(SpecId.Cancun, 10000, 2000i64) == 2000
+
+    // state.blood: PUSH32 jumpdest masking, code_hash_of, is_empty_account all combos, journal no-ops,
+    // precompile 10 warm, selfdestruct selective storage wipe, EIP-161 pruning all 4 branches!
+    let p32_jd: Vec<u8> = Vec.filled<u8>(34, 0x5Bu8)
+    p32_jd[0] = 0x7Fu8 // PUSH32 consumes bytes 1..33 -> byte 1 is NOT jumpdest, byte 33 IS jumpdest!
+    let jd32: Vec<u8> = analyze_jumpdests(p32_jd)
+    assert jd32[1] == 0u8 && jd32[33] == 1u8
+
+    let ws: WorldState = WorldState.new()
+    let s1: Address = Address.from_u64(0xA1)
+    let s2: Address = Address.from_u64(0xA2)
+    let s3: Address = Address.from_u64(0xA3)
+    let s4: Address = Address.from_u64(0xA4)
+    let s5: Address = Address.from_u64(0xA5)
+    ws.set_account(s1, blood_u256.ZERO, 1, []) // nonce != 0, empty code -> non-empty, hash == EMPTY_CODE_HASH
+    ws.set_account(s2, blood_u256.ONE, 0, []) // balance != 0, empty code -> non-empty, hash == EMPTY_CODE_HASH
+    ws.set_account(s3, blood_u256.ZERO, 0, [0x00u8]) // code != empty -> non-empty, hash != EMPTY_CODE_HASH
+    ws.set_account(s4, blood_u256.ZERO, 0, []) // exists=true, but EIP-161 empty -> hash == 0, is_empty == true
+    assert ws.code_hash_of(s1) == EMPTY_CODE_HASH.value
+    assert ws.code_hash_of(s2) == EMPTY_CODE_HASH.value
+    assert ws.code_hash_of(s3) != blood_u256.ZERO && ws.code_hash_of(s3) != EMPTY_CODE_HASH.value
+    assert ws.code_hash_of(s4).is_zero()
+    assert ws.code_hash_of(s5).is_zero()
+    assert !ws.is_empty_account(s1)
+    assert !ws.is_empty_account(s2)
+    assert !ws.is_empty_account(s3)
+    assert ws.is_empty_account(s4)
+    assert ws.is_empty_account(s5)
+
+    // Journal no-op checks
+    let j0: u64 = ws.journal.len()
+    ws.sstore(s1, blood_u256.ONE, blood_u256.ZERO) // unset -> 0 no-op
+    assert ws.journal.len() == j0
+    ws.sstore(s1, blood_u256.ONE, blood_u256.U256.from_u64(5))
+    let j1: u64 = ws.journal.len()
+    ws.sstore(s1, blood_u256.ONE, blood_u256.U256.from_u64(5)) // same value no-op
+    assert ws.journal.len() == j1
+    ws.add_balance(s5, blood_u256.ZERO)
+    ws.sub_balance(s5, blood_u256.ZERO)
+    assert ws.journal.len() == j1
+    assert ws.transfer(s2, s2, blood_u256.ONE)
+    assert ws.journal.len() == j1
+    let _ti = ws.touch_account(s1, false)
+    let j2: u64 = ws.journal.len()
+    let _ti2 = ws.touch_account(s1, false) // already exists & touched -> no new journal entry
+    assert ws.journal.len() == j2
+    let _ti3 = ws.touch_account(s1, true)
+    assert ws.was_created_in_tx(s1)
+    ws.deploy_code(s1, [])
+    assert ws.code_hash_of(s1) == EMPTY_CODE_HASH.value
+    ws.deploy_code(s1, [0x60u8, 0x01u8])
+    assert ws.code_hash_of(s1) != EMPTY_CODE_HASH.value && !ws.code_hash_of(s1).is_zero()
+
+    // begin_tx warms precompile 10; finalize_tx selectively wipes only destroyed contract storage & prunes only empty touched accounts
+    ws.begin_tx(SpecId.Cancun, s1, s2, s3, [])
+    assert ws.warm_addresses.contains(Address.from_u64(10))
+    ws.set_storage(s2, blood_u256.ONE, blood_u256.U256.from_u64(88))
+    let _t1 = ws.touch_account(s1, false)
+    let _t2 = ws.touch_account(s2, false)
+    let _t3 = ws.touch_account(s3, false)
+    let _t4 = ws.touch_account(s4, false)
+    ws.mark_selfdestruct(s1)
+    ws.finalize_tx(SpecId.Cancun)
+    assert ws.sload(s1, blood_u256.ONE).is_zero()
+    assert ws.sload(s2, blood_u256.ONE) == blood_u256.U256.from_u64(88)
+    // s2 (bal>0) and s3 (code>0) must still exist; s4 (empty) must be pruned!
+    if ws.account_index.get_view(s2) is .Some(i2) { assert ws.accounts[i2].exists }
+    if ws.account_index.get_view(s3) is .Some(i3) { assert ws.accounts[i3].exists }
+    if ws.account_index.get_view(s4) is .Some(i4) { assert !ws.accounts[i4].exists }
+}
+
+test "mut_p2_precompiles_and_knuth_d_survivors" {
+    // is_precompile exact boundaries 1, 4, 5, 8, 9, 10
+    assert is_precompile(SpecId.Frontier, Address.from_u64(1))
+    assert is_precompile(SpecId.Frontier, Address.from_u64(4))
+    assert !is_precompile(SpecId.Frontier, Address.from_u64(5))
+    assert is_precompile(SpecId.Constantinople, Address.from_u64(5))
+    assert is_precompile(SpecId.Cancun, Address.from_u64(5))
+    assert is_precompile(SpecId.Cancun, Address.from_u64(9))
+    assert is_precompile(SpecId.Cancun, Address.from_u64(10))
+
+    // execute_precompile hi/mid != 0 and invalid lo == 11
+    match execute_precompile(SpecId.Cancun, Address { hi: 1u32, mid: 0, lo: 2 }, [], 1000) {
+        .Error => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, Address { hi: 0u32, mid: 1, lo: 2 }, [], 1000) {
+        .Error => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, Address.from_u64(11), [], 1000) {
+        .Error => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Constantinople, Address.from_u64(9), [], 1000) {
+        .Error => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Constantinople, Address.from_u64(10), [], 1000) {
+        .Error => {}
+        _ => { assert false }
+    }
+
+    // Exact gas_limit == cost on SHA256 (72), RIPEMD160 (720), Identity (18)
+    match execute_precompile(SpecId.Cancun, Address.from_u64(2), "abc", 72) {
+        .Ok { gas_used, .. } => { assert gas_used == 72 }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, Address.from_u64(3), "abc", 720) {
+        .Ok { gas_used, .. } => { assert gas_used == 720 }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, Address.from_u64(4), "abc", 18) {
+        .Ok { gas_used, .. } => { assert gas_used == 18 }
+        _ => { assert false }
+    }
+
+    // ecRecover with v=28 via execute_precompile (kills v==28 mutation!)
+    let h_v: Vec<u8> = hex_decode("456e9aea5e197a1f1af7a3e85a3212fa4049a3ba34c2289b4c860fc0b0c64ef3")?
+    let r_v: Vec<u8> = hex_decode("809917aa0f28e37b98adb6f9594b691573c2718f3cb9cc84386aaad7be1fdfcc")?
+    let s_v: Vec<u8> = hex_decode("2939e2052edc6928bedb25a0f54ff89271740e922b74247f358e17e60e42a815")?
+    let ec28: Vec<u8> = Vec.filled<u8>(128, 0u8)
+    for i in 0..32 {
+        ec28[i] = h_v[i]
+        ec28[64 + i] = r_v[i]
+        ec28[96 + i] = s_v[i]
+    }
+    ec28[63] = 28u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(1), ec28, 3000) {
+        .Ok { gas_used, output } => { assert gas_used == 3000 && output.len() == 32 }
+        _ => { assert false }
+    }
+    // Valid (hash, v=27, r, s) with non-zero byte in v[0..31] MUST return empty output (kills buf[i]!=0 guard!)
+    ec28[63] = 27u8
+    ec28[32] = 1u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(1), ec28, 3000) {
+        .Ok { gas_used, output } => { assert gas_used == 3000 && output.len() == 0 }
+        _ => { assert false }
+    }
+    // BLAKE2f invalid f=2 with rounds=100 and gas_limit=0 MUST return Error (not OutOfGas!)
+    let b2_badf_oog: Vec<u8> = Vec.filled<u8>(213, 0u8)
+    b2_badf_oog[3] = 100u8
+    b2_badf_oog[212] = 2u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(9), b2_badf_oog, 0) {
+        .Error => {}
+        _ => { assert false }
+    }
+    // ModExp: base_len=40, mod_len=0 -> empty output (big-int mod_len == 0 guard!)
+    let ml0_big: Vec<u8> = Vec.filled<u8>(96 + 40, 0u8)
+    ml0_big[31] = 40u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), ml0_big, 50_000) {
+        .Ok { output, .. } => { assert output.len() == 0 }
+        _ => { assert false }
+    }
+    // ModExp: base == mod (40 bytes, exp=1) -> 0, and base = mod - 1 (exp=1) -> mod - 1 (kills bi_ge mutations!)
+    let eq_in: Vec<u8> = Vec.filled<u8>(96 + 40 + 1 + 40, 0u8)
+    eq_in[31] = 40u8
+    eq_in[63] = 1u8
+    eq_in[95] = 40u8
+    eq_in[96 + 7] = 0x10u8
+    eq_in[96 + 39] = 5u8
+    eq_in[96 + 40] = 1u8
+    eq_in[96 + 41 + 7] = 0x10u8
+    eq_in[96 + 41 + 39] = 5u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), eq_in, 50_000) {
+        .Ok { output, .. } => { assert output.len() == 40 && output[7] == 0u8 && output[39] == 0u8 }
+        _ => { assert false }
+    }
+    eq_in[96 + 39] = 4u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), eq_in, 50_000) {
+        .Ok { output, .. } => { assert output.len() == 40 && output[7] == 0x10u8 && output[39] == 4u8 }
+        _ => { assert false }
+    }
+
+    // ModExp: exact gas_limit == cost (200), base_len=0 & mod_len=1, base_len=32 & exp_len=32 & mod_len=32,
+    // fast-path mod == 0, big-int mod == 0, big-int mod == 2^64 + 1 (2 limbs with lo == 1),
+    // big-int base == 0 (bi_mul empty), exp_len == 0, exp_start == input.len()!
+    let me_b0_m1: Vec<u8> = Vec.filled<u8>(97, 0u8)
+    me_b0_m1[95] = 1u8
+    me_b0_m1[96] = 5u8 // base_len=0, exp_len=0, mod_len=1, mod=5 -> 0^0 mod 5 = 1
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), me_b0_m1, 200) {
+        .Ok { gas_used, output } => { assert gas_used == 200 && output.len() == 1 && output[0] == 1u8 }
+        _ => { assert false }
+    }
+    // Fast-path exact 32-byte lengths (base=32, exp=32, mod=32): 2^10 mod 1000 = 24
+    let me32: Vec<u8> = Vec.filled<u8>(96 + 96, 0u8)
+    me32[31] = 32u8
+    me32[63] = 32u8
+    me32[95] = 32u8
+    me32[96 + 31] = 2u8
+    me32[96 + 63] = 10u8
+    me32[96 + 94] = 0x03u8
+    me32[96 + 95] = 0xE8u8 // 1000
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), me32, 10_000) {
+        .Ok { output, .. } => { assert output.len() == 32 && output[31] == 24u8 && output[30] == 0u8 }
+        _ => { assert false }
+    }
+    // Fast-path mod == 0 -> all zero output
+    let me_m0: Vec<u8> = Vec.filled<u8>(99, 0u8)
+    me_m0[31] = 1u8
+    me_m0[63] = 1u8
+    me_m0[95] = 1u8
+    me_m0[96] = 5u8
+    me_m0[97] = 3u8
+    me_m0[98] = 0u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), me_m0, 1000) {
+        .Ok { output, .. } => { assert output.len() == 1 && output[0] == 0u8 }
+        _ => { assert false }
+    }
+    // Big-int: mod == 0 (40 bytes) -> all zero 40 bytes
+    let big_m0: Vec<u8> = Vec.filled<u8>(96 + 40, 0u8)
+    big_m0[31] = 40u8
+    big_m0[63] = 1u8
+    big_m0[95] = 40u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), big_m0, 50_000) {
+        .Ok { output, .. } => { assert output.len() == 40 && output[39] == 0u8 }
+        _ => { assert false }
+    }
+    // Big-int: base == 0, exp == 3, mod == 2^64 + 1 (40 bytes, 2 limbs `[1, 1]` -> kills `len != 1 && m[0] == 1`!)
+    // Also test base = 2^64, exp = 2, mod = 2^64 + 1: (2^64)^2 = (-1)^2 = 1 (mod 2^64 + 1)!
+    let big_2l: Vec<u8> = Vec.filled<u8>(96 + 40 + 1 + 40, 0u8)
+    big_2l[31] = 40u8
+    big_2l[63] = 1u8
+    big_2l[95] = 40u8
+    // base = 2^64 (byte 31 = 1)
+    big_2l[96 + 31] = 1u8
+    big_2l[96 + 40] = 2u8
+    // mod = 2^64 + 1 (byte 31 = 1, byte 39 = 1)
+    big_2l[96 + 41 + 31] = 1u8
+    big_2l[96 + 41 + 39] = 1u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), big_2l, 50_000) {
+        .Ok { output, .. } => { assert output.len() == 40 && output[39] == 1u8 && output[31] == 0u8 }
+        _ => { assert false }
+    }
+    // Big-int: base == 0, exp == 3, mod == 2^64 + 1 -> 0 (exercises bi_mul empty!)
+    big_2l[96 + 31] = 0u8
+    big_2l[96 + 40] = 3u8
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), big_2l, 50_000) {
+        .Ok { output, .. } => { assert output.len() == 40 && output[39] == 0u8 }
+        _ => { assert false }
+    }
+    // Big-int: dense multi-limb Knuth D with non-zero lower limbs, shift > 0, and q_hat refinement!
+    // m = 0x01_ffffffffffffff_ffffffffffffff_ffffffffffffff_ffffffffffffff (33 bytes, shift = 56, all lower limbs dense!)
+    // base = m - 3, exp = 5 -> (-3)^5 = -243 = m - 243 (mod m)!
+    // Also triggers multi-limb shift normalization `m[vi - 1] >> inv`, trial q refinement, and unnormalization!
+    let dense: Vec<u8> = Vec.filled<u8>(96 + 33 + 1 + 33, 0u8)
+    dense[31] = 33u8
+    dense[63] = 1u8
+    dense[95] = 33u8
+    dense[96] = 0x01u8
+    for i in 1..33 { dense[96 + i] = 0xFFu8 }
+    dense[96 + 32] = 0xFCu8 // m - 3
+    dense[96 + 33] = 5u8 // exp = 5
+    dense[96 + 34] = 0x01u8
+    for i in 1..33 { dense[96 + 34 + i] = 0xFFu8 } // m
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), dense, 100_000) {
+        .Ok { output, .. } => {
+            assert output.len() == 33
+            assert output[0] == 0x01u8
+            assert output[31] == 0xFFu8
+            assert output[32] == 0x0Cu8 // 0xFF - 243 = 0x0C!
+        }
+        _ => { assert false }
+    }
+    // base_len = 1, exp_len = 33, mod_len = 1 (exercises big-int path when only exp_len > 32!)
+    let exp33: Vec<u8> = Vec.filled<u8>(96 + 1 + 33 + 1, 0u8)
+    exp33[31] = 1u8
+    exp33[63] = 33u8
+    exp33[95] = 1u8
+    exp33[96] = 2u8
+    exp33[96 + 1 + 32] = 10u8 // exp = 10
+    exp33[96 + 1 + 33] = 100u8 // mod = 100 -> 1024 mod 100 = 24
+    match execute_precompile(SpecId.Cancun, Address.from_u64(5), exp33, 50_000) {
+        .Ok { output, .. } => { assert output.len() == 1 && output[0] == 24u8 }
+        _ => { assert false }
+    }
+}
+
+test "mut_p2_interpreter_non_zero_stack_and_boundaries" {
+    // Kills all `stack[sp - 1]` -> `stack[sp - 0]` ARITH survivors by ensuring operands & results != 0 and != second arg!
+    // DIV(20, 4) = 5 (5 != 4)
+    let r_div = run_bytecode(SpecId.Cancun, hex_decode("60046014045f5260205ff3")?, [], 1000)
+    assert is_success(r_div) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_div))? == blood_u256.U256.from_u64(5)
+    // SIGNEXTEND(1, 0x8000) = 0xff..ff8000 (b_idx == 1 != 0)
+    let r_sx = run_bytecode(SpecId.Cancun, hex_decode("61800060010b5f5260205ff3")?, [], 1000)
+    assert is_success(r_sx) && unwrap_success_output(r_sx)[0] == 0xFFu8 && unwrap_success_output(r_sx)[30] == 0x80u8
+    // SLT(-2, 5) = 1 (a = -2 != 0, res = 1 != b = 5)
+    let r_slt = run_bytecode(SpecId.Cancun, hex_decode("6005600119125f5260205ff3")?, [], 1000)
+    assert is_success(r_slt) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_slt))? == blood_u256.ONE
+    // SGT(5, -2) = 1 (a = 5 != 0, res = 1 != b = -2)
+    let r_sgt = run_bytecode(SpecId.Cancun, hex_decode("6001196005135f5260205ff3")?, [], 1000)
+    assert is_success(r_sgt) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_sgt))? == blood_u256.ONE
+    // NOT(0x1234) != MAX (non-zero operand!)
+    let r_not = run_bytecode(SpecId.Cancun, hex_decode("611234195f5260205ff3")?, [], 1000)
+    assert is_success(r_not) && unwrap_success_output(r_not)[31] == 0xCBu8
+    // SAR(4, -32) = -2 (sh = 4 != 0, res = -2 != val = -32)
+    let r_sar = run_bytecode(SpecId.Cancun, hex_decode("601f1960041d5f5260205ff3")?, [], 1000)
+    assert is_success(r_sar) && unwrap_success_output(r_sar)[31] == 0xFEu8
+    // KECCAK256(off=32, sz=32) where mem[32..64] = 1 != mem[0..32] = 0
+    let r_k32 = run_bytecode(SpecId.Cancun, hex_decode("600160205260206020205f5260205ff3")?, [], 1000)
+    let r_k0 = run_bytecode(SpecId.Cancun, hex_decode("600160205260205f205f5260205ff3")?, [], 1000)
+    assert is_success(r_k32) && unwrap_success_output(r_k32) != unwrap_success_output(r_k0)
+
+    // Non-zero offset MSTORE8(32, 0xAB), MLOAD(32), CALLDATALOAD(4), CALLDATACOPY(32,0,4), CODECOPY(32,0,4), LOG0(32,4), REVERT(32,4)
+    let r_m8 = run_bytecode(SpecId.Cancun, hex_decode("60ab60205360016020f3")?, [], 1000)
+    assert is_success(r_m8) && hex_encode(unwrap_success_output(r_m8)) == "ab"
+    let r_ml = run_bytecode(SpecId.Cancun, hex_decode("60776020526020515f5260205ff3")?, [], 1000)
+    assert is_success(r_ml) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_ml))? == blood_u256.U256.from_u64(0x77)
+    let r_cdl = run_bytecode(SpecId.Cancun, hex_decode("6004355f5260045ff3")?, [0u8, 0u8, 0u8, 0u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8], 1000)
+    assert is_success(r_cdl) && hex_encode(unwrap_success_output(r_cdl)) == "11223344"
+    // CALLDATALOAD at exact off == cd_len -> 0
+    let r_cdl_end = run_bytecode(SpecId.Cancun, hex_decode("6004355f5260205ff3")?, [1u8, 2u8, 3u8, 4u8], 1000)
+    assert is_success(r_cdl_end) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_cdl_end))?.is_zero()
+    let r_cdc = run_bytecode(SpecId.Cancun, hex_decode("60045f60203760046020f3")?, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8], 1000)
+    assert is_success(r_cdc) && hex_encode(unwrap_success_output(r_cdc)) == "aabbccdd"
+    // CALLDATACOPY with sz == 0 and with src_off == src_len (zero-filled)
+    let r_cdc0 = run_bytecode(SpecId.Cancun, hex_decode("5f5f6020376004600460203760046020f3")?, [1u8, 2u8, 3u8, 4u8], 1000)
+    assert is_success(r_cdc0) && hex_encode(unwrap_success_output(r_cdc0)) == "00000000"
+    let r_cc = run_bytecode(SpecId.Cancun, hex_decode("60025f60203960026020f3")?, [], 1000)
+    assert is_success(r_cc) && hex_encode(unwrap_success_output(r_cc)) == "6002"
+    let r_l0 = run_bytecode(SpecId.Cancun, hex_decode("63aabbccdd6020526004603ca000")?, [], 5000)
+    assert is_success(r_l0) && r_l0.logs.len() == 1 && hex_encode(r_l0.logs[0].data) == "aabbccdd"
+    let r_rev = run_bytecode(SpecId.Cancun, hex_decode("63123456786020526004603cfd")?, [], 5000)
+    match r_rev.outcome {
+        .Revert { output } => { assert hex_encode(output) == "12345678" }
+        _ => { assert false }
+    }
+
+    // BALANCE, EXTCODESIZE, EXTCODECOPY, EXTCODEHASH, BLOCKHASH(44, 43, 299, 300) returning ACTUAL values!
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    evm.block.number = blood_u256.U256.from_u64(300)
+    evm.block.block_hashes.insert(43, B256.from_u256(blood_u256.U256.from_u64(0x4343)))
+    evm.block.block_hashes.insert(44, B256.from_u256(blood_u256.U256.from_u64(0x4444)))
+    evm.block.block_hashes.insert(299, B256.from_u256(blood_u256.U256.from_u64(0x2999)))
+    evm.block.block_hashes.insert(300, B256.from_u256(blood_u256.U256.from_u64(0x3000)))
+    let ext: Address = Address.from_u64(0x77)
+    evm.state.set_account(ext, blood_u256.U256.from_u64(888), 0, [0x11u8, 0x22u8, 0x33u8])
+    let runner: Address = Address.from_u64(0x42)
+    // Check BALANCE(0x77)==888, EXTCODESIZE(0x77)==3, EXTCODEHASH(0x77), EXTCODECOPY(0x77, 32, 0, 3),
+    // BLOCKHASH(44)==0x4444, BLOCKHASH(43)==0, BLOCKHASH(300)==0
+    let probe: Vec<u8> = hex_decode("6077315f5260773b60205260773f604052602c40606052602b4060805261012c4060a05260035f60c060773c60c35ff3")?
+    evm.state.set_account(runner, blood_u256.ZERO, 0, probe)
+    let r_pr = evm.transact_readonly(make_tx(Address.from_u64(1), .Some(runner), [], 0))
+    assert is_success(r_pr)
+    let po: Vec<u8> = unwrap_success_output(r_pr)
+    assert po.len() == 0xC3
+    assert blood_u256.U256.from_be_bytes(po.view_of()[0..32])? == blood_u256.U256.from_u64(888)
+    assert blood_u256.U256.from_be_bytes(po.view_of()[32..64])? == blood_u256.U256.from_u64(3)
+    assert blood_u256.U256.from_be_bytes(po.view_of()[64..96])? == evm.state.code_hash_of(ext)
+    assert blood_u256.U256.from_be_bytes(po.view_of()[96..128])? == blood_u256.U256.from_u64(0x4444)
+    assert blood_u256.U256.from_be_bytes(po.view_of()[128..160])?.is_zero()
+    assert blood_u256.U256.from_be_bytes(po.view_of()[160..192])?.is_zero()
+    assert po[192] == 0x11u8 && po[193] == 0x22u8 && po[194] == 0x33u8
+
+    // Exact gas_left == cost succeeds (PUSH1 1 -> gas 3; STOP -> gas 0)
+    assert is_success(run_bytecode(SpecId.Cancun, [0x60u8, 0x01u8], [], 3))
+    // JUMP & JUMPI with dest == code_len -> InvalidJump!
+    assert is_halt(run_bytecode(SpecId.Cancun, hex_decode("600356")?, [], 1000), HaltReason.InvalidJump)
+    assert is_halt(run_bytecode(SpecId.Cancun, hex_decode("6001600557")?, [], 1000), HaltReason.InvalidJump)
+
+    // Copy ops OOG specifically on c_cost (3 * words)!
+    // CALLDATACOPY(0, 0, 32): setup 3*3=9 + base 3 + mem 3 = 15, c_cost = 3 -> gas=17 OOG, gas=18 OK!
+    assert is_halt(run_bytecode(SpecId.Cancun, hex_decode("60205f5f37")?, [], 15), HaltReason.OutOfGas)
+    assert is_halt(run_bytecode(SpecId.Cancun, hex_decode("60205f5f39")?, [], 15), HaltReason.OutOfGas)
+    assert is_halt(run_bytecode(SpecId.Cancun, hex_decode("60205f5f60423c")?, [], 112), HaltReason.OutOfGas)
+    // RETURNDATACOPY(dst=32, src=0, sz=4) + RETURNDATACOPY(dst=0, src=4, sz=0) + OOG on c_cost!
+    let rd_callee: Vec<u8> = hex_decode("63a1b2c3d45f526004601cf3")?
+    let rd_caller: Vec<u8> = hex_decode("5f5f5f5f5f6099612710f15060045f60203e5f60045f3e60046020f3")?
+    evm.state.set_account(runner, blood_u256.ZERO, 0, rd_caller)
+    evm.state.set_account(Address.from_u64(0x99), blood_u256.ZERO, 0, rd_callee)
+    let r_rd2 = evm.transact_readonly(make_tx(Address.from_u64(1), .Some(runner), [], 0))
+    assert is_success(r_rd2) && hex_encode(unwrap_success_output(r_rd2)) == "a1b2c3d4"
+
+    // CREATE inside STATICCALL with 3 args -> StateChangeDuringStaticCall!
+    let f_cs: CallFrame = CallFrame {
+        address: runner,
+        caller: Address.from_u64(1),
+        code_address: runner,
+        origin: Address.from_u64(1),
+        value: blood_u256.ZERO,
+        gas_price: blood_u256.ZERO,
+        calldata: Vec.new<u8>(),
+        code: hex_decode("5f5f5ff0")?,
+        jumpdests: Vec.new<u8>(),
+        blob_hashes: Vec.new<B256>(),
+        gas_limit: 50_000,
+        is_static: true,
+        depth: 0,
+    }
+    assert is_halt(evm.execute_frame(move f_cs), HaltReason.StateChangeDuringStaticCall)
+
+    // CREATE returning 0xEF, MAX_CODE_SIZE+1, and exact MAX_CODE_SIZE from inside a contract!
+    // Child initcode `60ef5f5360015ff3` (8 bytes) -> CREATE pushes 0 (invalid_ef)
+    let c_ef: Vec<u8> = hex_decode("6760ef5f5360015ff35f52600860185ff05f5260205ff3")?
+    let r_cef = run_bytecode(SpecId.Cancun, c_ef, [], 200_000)
+    assert is_success(r_cef) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_cef))?.is_zero()
+    // Child initcode `6160015ff3` (5 bytes, returns 24577 zeros) -> CREATE pushes 0 (too_big)
+    let c_big: Vec<u8> = hex_decode("646160015ff35f526005601b5ff05f5260205ff3")?
+    let r_cbig = run_bytecode(SpecId.Cancun, c_big, [], 6_000_000)
+    assert is_success(r_cbig) && blood_u256.U256.from_be_bytes(unwrap_success_output(r_cbig))?.is_zero()
+    // Child initcode `6160005ff3` (5 bytes, returns 24576 zeros) -> CREATE pushes non-zero addr!
+    let c_okmax: Vec<u8> = hex_decode("646160005ff35f526005601b5ff05f5260205ff3")?
+    let r_cokmax = run_bytecode(SpecId.Cancun, c_okmax, [], 6_000_000)
+    assert is_success(r_cokmax) && !blood_u256.U256.from_be_bytes(unwrap_success_output(r_cokmax))?.is_zero()
+
+    // CALL vs CALLCODE with value > 0 to empty account (CALL charges 25000 new_account + transfers; CALLCODE does NOT!)
+    let evm_cc: Evm = Evm.new(SpecId.Cancun)
+    let empty_t: Address = Address.from_u64(0x9999)
+    let c_call_val: Vec<u8> = hex_decode("5f5f5f5f6001619999612710f15000")?
+    let c_ccode_val: Vec<u8> = hex_decode("5f5f5f5f6001619999612710f25000")?
+    evm_cc.state.set_account(runner, blood_u256.U256.from_u64(100), 0, c_call_val)
+    let r_cv = evm_cc.transact_readonly(make_tx(Address.from_u64(1), .Some(runner), [], 0))
+    evm_cc.state.set_account(runner, blood_u256.U256.from_u64(100), 0, c_ccode_val)
+    let r_ccv = evm_cc.transact_readonly(make_tx(Address.from_u64(1), .Some(runner), [], 0))
+    assert is_success(r_cv) && is_success(r_ccv)
+    assert r_cv.gas_used == r_ccv.gas_used + GAS_NEW_ACCOUNT
+    // CALL with value > 0 to NON-empty account does NOT charge GAS_NEW_ACCOUNT!
+    evm_cc.state.set_account(empty_t, blood_u256.ONE, 0, [])
+    evm_cc.state.set_account(runner, blood_u256.U256.from_u64(100), 0, c_call_val)
+    let r_cv_ne = evm_cc.transact_readonly(make_tx(Address.from_u64(1), .Some(runner), [], 0))
+    assert is_success(r_cv_ne) && r_cv_ne.gas_used == r_ccv.gas_used
+
+    // Frontier CALL with req_gas == gas_left succeeds!
+    // PUSH1 0 x5 (15) + PUSH1 0x99 (3) + PUSH1 100 (3) + CALL access (40) = 61 -> gas_limit = 161 => gas_left == 100 == req_gas!
+    let f_call_eq: Vec<u8> = hex_decode("6000600060006000600060996064f1")?
+    assert is_success(run_bytecode(SpecId.Frontier, f_call_eq, [], 161))
+
+    // SELFDESTRUCT gas rules: Cancun zero-bal to empty beneficiary (no 25000), nonzero-bal to non-empty (no 25000),
+    // nonzero-bal to empty (+25000), Frontier nonzero-bal to empty (no 25000)!
+    let sd_empty: Vec<u8> = hex_decode("61beef5061beefff")? // warm? no, just 61beefff
+    let _u = sd_empty
+    let sd_op: Vec<u8> = hex_decode("61beefff")?
+    let r_sd_z = run_bytecode(SpecId.Cancun, sd_op, [], 20_000) // bal=0 -> 5000+2600=7600 (<20000)
+    assert is_success(r_sd_z) && r_sd_z.gas_used == 7603
+    let evm_f: Evm = Evm.new(SpecId.Frontier)
+    evm_f.state.set_account(runner, blood_u256.U256.from_u64(10), 0, sd_op)
+    let r_sd_f = evm_f.transact_readonly(make_tx(Address.from_u64(1), .Some(runner), [], 0))
+    assert is_success(r_sd_f) && r_sd_f.gas_used == 21_003 - 10_501 // 21000 + 3 (PUSH2), refund capped at 21003/2 = 10501!
+}

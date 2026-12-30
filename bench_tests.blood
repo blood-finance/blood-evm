@@ -1,0 +1,144 @@
+namespace blood_evm
+
+/// Benchmarks Cancun `fib_100` execution (exact `revm v19.7.0` parity workload).
+pub fn bench_fib_100(mut b: std.perf.Bencher) -> u64 {
+    let code: Vec<u8> = hex_decode("6000600160645b80156018576001900391810190916006565b505060005260206000f3") ?? Vec.new<u8>()
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    let out: u64 = 0
+    while b.step() {
+        let tx: TxEnv = TxEnv {
+            origin: sender,
+            caller: sender,
+            to: .Some(target),
+            value: blood_u256.ZERO,
+            data: Vec.new<u8>(),
+            gas_limit: 30_000_000,
+            gas_price: blood_u256.ZERO,
+            nonce: 0,
+            access_list: Vec.new<AccessListItem>(),
+            blob_hashes: Vec.new<B256>(),
+        }
+        let res: ExecutionResult = evm.transact_readonly(move tx)
+        out = out.wrapping_add(res.gas_used)
+    }
+    out.black_box()
+}
+
+/// Benchmarks Cancun `mulmod_64` execution (exact `revm v19.7.0` parity workload).
+pub fn bench_mulmod_64(mut b: std.perf.Bencher) -> u64 {
+    let code: Vec<u8> = hex_decode("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff436f123456789abcdef123456789abcdef13600760405b8015605257600190039083838209905083600182089050906036565b5060005260206000f3") ?? Vec.new<u8>()
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    let out: u64 = 0
+    while b.step() {
+        let tx: TxEnv = TxEnv {
+            origin: sender,
+            caller: sender,
+            to: .Some(target),
+            value: blood_u256.ZERO,
+            data: Vec.new<u8>(),
+            gas_limit: 30_000_000,
+            gas_price: blood_u256.ZERO,
+            nonce: 0,
+            access_list: Vec.new<AccessListItem>(),
+            blob_hashes: Vec.new<B256>(),
+        }
+        let res: ExecutionResult = evm.transact_readonly(move tx)
+        out = out.wrapping_add(res.gas_used)
+    }
+    out.black_box()
+}
+
+/// Benchmarks Cancun `keccak_32x64b` execution (exact `revm v19.7.0` parity workload).
+pub fn bench_keccak_32x64b(mut b: std.perf.Bencher) -> u64 {
+    let code: Vec<u8> = hex_decode("602a600052609960205260205b8015602757600190036040600020806000528118602052600c565b5060206000f3") ?? Vec.new<u8>()
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    let out: u64 = 0
+    while b.step() {
+        let tx: TxEnv = TxEnv {
+            origin: sender,
+            caller: sender,
+            to: .Some(target),
+            value: blood_u256.ZERO,
+            data: Vec.new<u8>(),
+            gas_limit: 30_000_000,
+            gas_price: blood_u256.ZERO,
+            nonce: 0,
+            access_list: Vec.new<AccessListItem>(),
+            blob_hashes: Vec.new<B256>(),
+        }
+        let res: ExecutionResult = evm.transact_readonly(move tx)
+        out = out.wrapping_add(res.gas_used)
+    }
+    out.black_box()
+}
+
+/// Benchmarks Cancun `cancun_storage_mcopy` execution (exact `revm v19.7.0` parity workload).
+pub fn bench_cancun_storage_mcopy(mut b: std.perf.Bencher) -> u64 {
+    let code: Vec<u8> = hex_decode("60185b8015602c5760019003806003168054815c01820160010180825580825d5f5260205f60205e506002565b5060206020f3") ?? Vec.new<u8>()
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, code)
+    let out: u64 = 0
+    while b.step() {
+        let tx: TxEnv = TxEnv {
+            origin: sender,
+            caller: sender,
+            to: .Some(target),
+            value: blood_u256.ZERO,
+            data: Vec.new<u8>(),
+            gas_limit: 30_000_000,
+            gas_price: blood_u256.ZERO,
+            nonce: 0,
+            access_list: Vec.new<AccessListItem>(),
+            blob_hashes: Vec.new<B256>(),
+        }
+        let res: ExecutionResult = evm.transact_readonly(move tx)
+        out = out.wrapping_add(res.gas_used)
+    }
+    out.black_box()
+}
+
+/// Benchmarks Cancun `nested_call_16x` execution (exact `revm v19.7.0` parity workload).
+pub fn bench_nested_call_16x(mut b: std.perf.Bencher) -> u64 {
+    let caller_code: Vec<u8> = hex_decode("60105b8015602157805f526020602060205f5f609961c350f150600190036002565b5060206020f3") ?? Vec.new<u8>()
+    let callee_code: Vec<u8> = hex_decode("5f355f5401805f555f5260ee60205fa160205ff3") ?? Vec.new<u8>()
+    let sender: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    let callee: Address = Address.from_u64(0x99)
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    evm.state.set_account(sender, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, caller_code)
+    evm.state.set_account(callee, blood_u256.ZERO, 0, callee_code)
+    let out: u64 = 0
+    while b.step() {
+        let tx: TxEnv = TxEnv {
+            origin: sender,
+            caller: sender,
+            to: .Some(target),
+            value: blood_u256.ZERO,
+            data: Vec.new<u8>(),
+            gas_limit: 30_000_000,
+            gas_price: blood_u256.ZERO,
+            nonce: 0,
+            access_list: Vec.new<AccessListItem>(),
+            blob_hashes: Vec.new<B256>(),
+        }
+        let res: ExecutionResult = evm.transact_readonly(move tx)
+        out = out.wrapping_add(res.gas_used)
+    }
+    out.black_box()
+}

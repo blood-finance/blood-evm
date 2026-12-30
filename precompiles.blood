@@ -1,0 +1,729 @@
+namespace blood_evm
+
+// Pure-Blood, zero-capability (`caps: []`) Ethereum precompiled contracts:
+// - `0x01` `ecRecover` (secp256k1 ECDSA public key recovery)
+// - `0x02` `SHA2-256`
+// - `0x03` `RIPEMD-160`
+// - `0x04` `Identity` (datacopy)
+// - `0x05` `ModExp` (EIP-2565 Cancun / EIP-198 Constantinople exact checked-U256 gas + Knuth Algorithm D big-int)
+// - `0x06` `ecAdd` (BN254 — recognized Byzantium+, fails closed)
+// - `0x07` `ecMul` (BN254 — recognized Byzantium+, fails closed)
+// - `0x08` `ecPairing` (BN254 — recognized Byzantium+, fails closed)
+// - `0x09` `BLAKE2f` (EIP-152 BLAKE2b F compression)
+// - `0x0a` `pointEvaluation` (KZG EIP-4844 — recognized Cancun, fails closed)
+
+pub enum PrecompileOutcome {
+    Ok { gas_used: u64, output: Vec<u8> },
+    OutOfGas,
+    Error,
+}
+
+/// Returns `true` if `addr` is an active precompile under `spec`.
+/// Unimplemented precompiles (`0x06..=0x08` on Byzantium+, `0x0a` on Cancun) are recognized
+/// so calls to them fail closed (`PrecompileOutcome.Error`) rather than succeeding as empty EOAs.
+@inline
+pub fn is_precompile(spec: SpecId, addr: Address) -> bool {
+    if addr.hi != 0u32 || addr.mid != 0 {
+        return false
+    }
+    if addr.lo >= 1 && addr.lo <= 4 {
+        return true
+    }
+    if addr.lo >= 5 && addr.lo <= 8 && spec.has_byzantium() {
+        return true
+    }
+    if (addr.lo == 9 || addr.lo == 10) && spec.has_cancun() {
+        return true
+    }
+    false
+}
+
+/// Dispatches execution of an active Ethereum precompile at `addr`.
+pub fn execute_precompile(
+    spec: SpecId,
+    addr: Address,
+    input: [u8],
+    gas_limit: u64,
+) -> PrecompileOutcome {
+    if addr.hi != 0u32 || addr.mid != 0 {
+        return PrecompileOutcome.Error
+    }
+    if addr.lo == 1 {
+        return precompile_ecrecover(input, gas_limit)
+    }
+    if addr.lo == 2 {
+        return precompile_sha256(input, gas_limit)
+    }
+    if addr.lo == 3 {
+        return precompile_ripemd160(input, gas_limit)
+    }
+    if addr.lo == 4 {
+        return precompile_identity(input, gas_limit)
+    }
+    if addr.lo == 5 && spec.has_byzantium() {
+        return precompile_modexp(spec, input, gas_limit)
+    }
+    if addr.lo == 9 && spec.has_cancun() {
+        return precompile_blake2f(input, gas_limit)
+    }
+    // Fail closed for unimplemented recognized precompiles (`0x06..=0x08` Byzantium+, `0x0a` Cancun)
+    // and any unrecognized address: consumes all forwarded gas and returns 0 on CALL stack.
+    PrecompileOutcome.Error
+}
+
+// =============================================================================
+// 0x01: ecRecover (3000 gas)
+// =============================================================================
+
+priv fn precompile_ecrecover(input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    let cost: u64 = 3000
+    if gas_limit < cost {
+        return PrecompileOutcome.OutOfGas
+    }
+    let buf: [u8; 128] = [0u8; 128]
+    let copy_len: u64 = if input.len() < 128 { input.len() } else { 128 }
+    for i in 0..copy_len {
+        buf[i] = input[i]
+    }
+
+    let hash: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        hash[i] = buf[i]
+    }
+
+    // `v` occupies bytes 32..64; top 31 bytes MUST be zero and byte 63 must be 27 or 28.
+    for i in 32..63 {
+        if buf[i] != 0u8 {
+            return PrecompileOutcome.Ok { gas_used: cost, output: Vec.new<u8>() }
+        }
+    }
+    let v: u8 = buf[63]
+    if v != 27u8 && v != 28u8 {
+        return PrecompileOutcome.Ok { gas_used: cost, output: Vec.new<u8>() }
+    }
+
+    let r_bytes: [u8; 32] = [0u8; 32]
+    let s_bytes: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        r_bytes[i] = buf[64 + i]
+        s_bytes[i] = buf[96 + i]
+    }
+    let r: blood_u256.U256 = blood_u256.U256.from_be_bytes(r_bytes) ?? blood_u256.ZERO
+    let s: blood_u256.U256 = blood_u256.U256.from_be_bytes(s_bytes) ?? blood_u256.ZERO
+
+    match ecrecover(hash, v, r, s) {
+        .Some(addr20) => {
+            let out: Vec<u8> = Vec.filled<u8>(32, 0u8)
+            for i in 0..20 {
+                out[12 + i] = addr20[i]
+            }
+            PrecompileOutcome.Ok { gas_used: cost, output: move out }
+        }
+        .None => {
+            PrecompileOutcome.Ok { gas_used: cost, output: Vec.new<u8>() }
+        }
+    }
+}
+
+// =============================================================================
+// 0x02: SHA2-256 (60 + 12 * words)
+// =============================================================================
+
+priv fn precompile_sha256(input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    let w: u64 = words_for_bytes(input.len()) ?? return PrecompileOutcome.OutOfGas
+    if w > (std.u64.MAX - 60) / 12 {
+        return PrecompileOutcome.OutOfGas
+    }
+    let cost: u64 = 60 + 12 * w
+    if gas_limit < cost {
+        return PrecompileOutcome.OutOfGas
+    }
+    let digest: [u8; 32] = sha256(input)
+    let out: Vec<u8> = Vec.with_capacity<u8>(32)
+    out.push_bytes(digest)
+    PrecompileOutcome.Ok { gas_used: cost, output: move out }
+}
+
+// =============================================================================
+// 0x03: RIPEMD-160 (600 + 120 * words, 32-byte left-padded output)
+// =============================================================================
+
+priv fn precompile_ripemd160(input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    let w: u64 = words_for_bytes(input.len()) ?? return PrecompileOutcome.OutOfGas
+    if w > (std.u64.MAX - 600) / 120 {
+        return PrecompileOutcome.OutOfGas
+    }
+    let cost: u64 = 600 + 120 * w
+    if gas_limit < cost {
+        return PrecompileOutcome.OutOfGas
+    }
+    let digest: [u8; 20] = ripemd160(input)
+    let out: Vec<u8> = Vec.filled<u8>(32, 0u8)
+    for i in 0..20 {
+        out[12 + i] = digest[i]
+    }
+    PrecompileOutcome.Ok { gas_used: cost, output: move out }
+}
+
+// =============================================================================
+// 0x04: Identity (15 + 3 * words)
+// =============================================================================
+
+priv fn precompile_identity(input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    let w: u64 = words_for_bytes(input.len()) ?? return PrecompileOutcome.OutOfGas
+    if w > (std.u64.MAX - 15) / 3 {
+        return PrecompileOutcome.OutOfGas
+    }
+    let cost: u64 = 15 + 3 * w
+    if gas_limit < cost {
+        return PrecompileOutcome.OutOfGas
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(input.len())
+    out.push_bytes(input)
+    PrecompileOutcome.Ok { gas_used: cost, output: move out }
+}
+
+// =============================================================================
+// 0x09: BLAKE2f (EIP-152, gas = rounds)
+// =============================================================================
+
+priv fn precompile_blake2f(input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    if input.len() != 213 {
+        return PrecompileOutcome.Error
+    }
+    let f_byte: u8 = input[212]
+    if f_byte != 0u8 && f_byte != 1u8 {
+        return PrecompileOutcome.Error
+    }
+    let rounds: u64 = ((input[0].to_u64() << 24)
+        | (input[1].to_u64() << 16)
+        | (input[2].to_u64() << 8)
+        | input[3].to_u64())
+    if gas_limit < rounds {
+        return PrecompileOutcome.OutOfGas
+    }
+    match blake2f_compress(input) {
+        .Some(digest) => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(64)
+            out.push_bytes(digest)
+            PrecompileOutcome.Ok { gas_used: rounds, output: move out }
+        }
+        .None => PrecompileOutcome.Error
+    }
+}
+
+// =============================================================================
+// 0x05: ModExp (EIP-2565 / EIP-198 checked U256 gas + Knuth Algorithm D big-int)
+// =============================================================================
+
+priv fn read_u256_padded(input: [u8], start: u64) -> blood_u256.U256 {
+    let buf: [u8; 32] = [0u8; 32]
+    if start < input.len() {
+        let avail: u64 = input.len() - start
+        let n: u64 = if avail < 32 { avail } else { 32 }
+        for i in 0..n {
+            buf[i] = input[start + i]
+        }
+    }
+    blood_u256.U256.from_be_bytes(buf) ?? blood_u256.ZERO
+}
+
+/// Reads the first `min(exp_len, 32)` bytes of the exponent starting at `96 + base_len`
+/// right-aligned into a `U256`, with zero heap allocation and overflow-safe offset math.
+priv fn read_exp_head(
+    input: [u8],
+    base_len_u256: blood_u256.U256,
+    exp_len_u256: blood_u256.U256,
+) -> blood_u256.U256 {
+    if exp_len_u256.is_zero() {
+        return blood_u256.ZERO
+    }
+    let base_len: u64 = u256_to_u64_opt(base_len_u256) ?? return blood_u256.ZERO
+    if base_len > std.u64.MAX - 96 {
+        return blood_u256.ZERO
+    }
+    let exp_start: u64 = 96 + base_len
+    if exp_start >= input.len() {
+        return blood_u256.ZERO
+    }
+    let head_len: u64 = if u256_to_u64_opt(exp_len_u256) is .Some(el) {
+        if el < 32 { el } else { 32 }
+    } else {
+        32
+    }
+    let avail: u64 = input.len() - exp_start
+    let copy_n: u64 = if avail < head_len { avail } else { head_len }
+    let buf: [u8; 32] = [0u8; 32]
+    let dest_start: u64 = 32 - head_len
+    for i in 0..copy_n {
+        buf[dest_start + i] = input[exp_start + i]
+    }
+    blood_u256.U256.from_be_bytes(buf) ?? blood_u256.ZERO
+}
+
+/// Computes `max(adjusted_exponent_length, 1)` in checked `U256`.
+priv fn modexp_calc_iter(
+    exp_len_u256: blood_u256.U256,
+    exp_head: blood_u256.U256,
+) -> Option<blood_u256.U256> {
+    let exp_bits: u64 = exp_head.bit_len()
+    let hi_bits: u64 = if exp_bits == 0 { 0 } else { exp_bits - 1 }
+    let thirty_two: blood_u256.U256 = blood_u256.U256.from_u64(32)
+    let adj: blood_u256.U256 = if blood_u256.le(exp_len_u256, thirty_two) {
+        blood_u256.U256.from_u64(hi_bits)
+    } else {
+        let rem_exp: blood_u256.U256 = blood_u256.wrapping_sub(exp_len_u256, thirty_two)
+        let scaled: blood_u256.U256 = blood_u256.checked_mul(rem_exp, blood_u256.U256.from_u64(8)) ?? return .None
+        blood_u256.checked_add(scaled, blood_u256.U256.from_u64(hi_bits)) ?? return .None
+    }
+    if blood_u256.gt(adj, blood_u256.ONE) {
+        .Some(adj)
+    } else {
+        .Some(blood_u256.ONE)
+    }
+}
+
+/// Computes exact EIP-2565 (Cancun) or EIP-198 (Constantinople/Byzantium) ModExp gas cost
+/// in checked `U256`, returning `.None` if the result overflows `u64`.
+pub fn modexp_gas(
+    spec: SpecId,
+    base_len_u256: blood_u256.U256,
+    exp_len_u256: blood_u256.U256,
+    mod_len_u256: blood_u256.U256,
+    exp_head: blood_u256.U256,
+) -> Option<u64> {
+    let max_len: blood_u256.U256 = if blood_u256.gt(base_len_u256, mod_len_u256) {
+        base_len_u256
+    } else {
+        mod_len_u256
+    }
+    let calc_iter: blood_u256.U256 = modexp_calc_iter(exp_len_u256, exp_head)?
+
+    if spec.has_cancun() {
+        // EIP-2565: words = ceil(max_len / 8), mult_complexity = words^2,
+        // gas = max(200, floor(mult_complexity * calc_iter / 3))
+        let ml_plus_7: blood_u256.U256 = blood_u256.checked_add(max_len, blood_u256.U256.from_u64(7)) ?? return .None
+        let words: blood_u256.U256 = blood_u256.evm_div(ml_plus_7, blood_u256.U256.from_u64(8))
+        let mult_complexity: blood_u256.U256 = blood_u256.checked_mul(words, words) ?? return .None
+        let prod: blood_u256.U256 = blood_u256.checked_mul(mult_complexity, calc_iter) ?? return .None
+        let gas_u256: blood_u256.U256 = blood_u256.evm_div(prod, blood_u256.U256.from_u64(3))
+        let g: u64 = u256_to_u64_opt(gas_u256)?
+        return .Some(if g < 200 { 200 } else { g })
+    }
+
+    // EIP-198 (Byzantium / Constantinople):
+    // mult_complexity(x) =
+    //   x <= 64:   x^2
+    //   x <= 1024: floor(x^2 / 4) + 96*x - 3072
+    //   else:      floor(x^2 / 16) + 480*x - 199680
+    // gas = floor(mult_complexity(max_len) * calc_iter / 20)
+    let c64: blood_u256.U256 = blood_u256.U256.from_u64(64)
+    let c1024: blood_u256.U256 = blood_u256.U256.from_u64(1024)
+    let x2: blood_u256.U256 = blood_u256.checked_mul(max_len, max_len) ?? return .None
+    let mult_complexity: blood_u256.U256 = if blood_u256.le(max_len, c64) {
+        x2
+    } else if blood_u256.le(max_len, c1024) {
+        let q: blood_u256.U256 = blood_u256.evm_div(x2, blood_u256.U256.from_u64(4))
+        let lin: blood_u256.U256 = blood_u256.checked_mul(blood_u256.U256.from_u64(96), max_len) ?? return .None
+        let s: blood_u256.U256 = blood_u256.checked_add(q, lin) ?? return .None
+        blood_u256.wrapping_sub(s, blood_u256.U256.from_u64(3072))
+    } else {
+        let q: blood_u256.U256 = blood_u256.evm_div(x2, blood_u256.U256.from_u64(16))
+        let lin: blood_u256.U256 = blood_u256.checked_mul(blood_u256.U256.from_u64(480), max_len) ?? return .None
+        let s: blood_u256.U256 = blood_u256.checked_add(q, lin) ?? return .None
+        blood_u256.wrapping_sub(s, blood_u256.U256.from_u64(199680))
+    }
+    let prod: blood_u256.U256 = blood_u256.checked_mul(mult_complexity, calc_iter) ?? return .None
+    let gas_u256: blood_u256.U256 = blood_u256.evm_div(prod, blood_u256.U256.from_u64(20))
+    u256_to_u64_opt(gas_u256)
+}
+
+// --- Arbitrary-precision unsigned big-integer (little-endian u64 limbs + Knuth Algorithm D) ---
+
+@inline
+priv fn bi_mac(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let p_lo: u64 = a.wrapping_mul(b)
+    let p_hi: u64 = std.u64.mul_hi(a, b)
+    let (s1, c1) = std.u64.carrying_add(p_lo, acc, false)
+    let (s2, c2) = std.u64.carrying_add(s1, carry, false)
+    let hi: u64 = p_hi.wrapping_add(if c1 { 1 } else { 0 }).wrapping_add(if c2 { 1 } else { 0 })
+    (s2, hi)
+}
+
+@inline
+priv fn bi_div_rem_2by1(hi: u64, lo: u64, d: u64) -> (u64, u64) {
+    std.u64.div_rem_wide(std.u64.Wide { hi, lo }, d) ?? (0, 0)
+}
+
+@inline
+priv fn bi_wide_mul_gt(q: u64, v0: u64, r_hi: u64, u_lo: u64) -> bool {
+    let p_hi: u64 = std.u64.mul_hi(q, v0)
+    if p_hi > r_hi {
+        return true
+    }
+    if p_hi < r_hi {
+        return false
+    }
+    q.wrapping_mul(v0) > u_lo
+}
+
+priv fn bi_trim(mut a: Vec<u64>) {
+    let n: u64 = a.len()
+    while n > 0 && a[n - 1] == 0 {
+        n -= 1
+    }
+    a.truncate(n)
+}
+
+/// Decodes a right-zero-padded big-endian integer from `input[start .. start + len)` directly
+/// into trimmed little-endian `u64` limbs without allocating an intermediate `len`-byte buffer.
+/// If `start >= input.len()` or all available bytes are zero, returns empty `Vec<u64>` with 0 allocation.
+priv fn bi_from_padded_be_slice(input: [u8], start: u64, len: u64) -> Vec<u64> {
+    if len == 0 || start >= input.len() {
+        return Vec.new<u64>()
+    }
+    let avail_raw: u64 = input.len() - start
+    let avail: u64 = if avail_raw < len { avail_raw } else { len }
+    let first_nz: u64 = 0
+    while first_nz < avail && input[start + first_nz] == 0u8 {
+        first_nz += 1
+    }
+    if first_nz >= avail {
+        return Vec.new<u64>()
+    }
+    let eff_len: u64 = len - first_nz
+    let limbs_len: u64 = (eff_len + 7) / 8
+    let out: Vec<u64> = Vec.filled<u64>(limbs_len, 0)
+    let nz_avail: u64 = avail - first_nz
+    for k in 0..nz_avail {
+        let b: u64 = input[start + first_nz + k].to_u64()
+        if b != 0 {
+            let lsb_pos: u64 = (eff_len - 1) - k
+            let li: u64 = lsb_pos / 8
+            let sh: u64 = (lsb_pos % 8) * 8
+            out[li] = out[li] | (b << sh)
+        }
+    }
+    bi_trim(mut out)
+    out
+}
+
+priv fn bi_to_be_bytes(a: [u64], out_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(out_len, 0u8)
+    let pos: u64 = 0
+    while pos < out_len {
+        let li: u64 = pos / 8
+        if li >= a.len() {
+            break
+        }
+        let sh: u64 = (pos % 8) * 8
+        out[out_len - 1 - pos] = ((a[li] >> sh) & 0xFFu64).to_u8()
+        pos += 1
+    }
+    out
+}
+
+priv fn bi_bit_len(a: [u64]) -> u64 {
+    if a.len() == 0 {
+        return 0
+    }
+    let top: u64 = a[a.len() - 1]
+    (a.len() - 1) * 64 + (64 - std.u64.leading_zeros(top))
+}
+
+@inline
+priv fn bi_get_bit(a: [u64], bit_idx: u64) -> bool {
+    let li: u64 = bit_idx / 64
+    if li >= a.len() {
+        return false
+    }
+    ((a[li] >> (bit_idx % 64)) & 1u64) != 0
+}
+
+priv fn bi_ge(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() {
+        return a.len() > b.len()
+    }
+    let i: u64 = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] {
+            return a[i] > b[i]
+        }
+    }
+    true
+}
+
+priv fn bi_mul(a: [u64], b: [u64]) -> Vec<u64> {
+    if a.len() == 0 || b.len() == 0 {
+        return Vec.new<u64>()
+    }
+    let out: Vec<u64> = Vec.filled<u64>(a.len() + b.len(), 0)
+    for i in 0..a.len() {
+        let ai: u64 = a[i]
+        let carry: u64 = 0
+        for j in 0..b.len() {
+            let (s, hi) = bi_mac(out[i + j], ai, b[j], carry)
+            out[i + j] = s
+            carry = hi
+        }
+        out[i + b.len()] = out[i + b.len()].wrapping_add(carry)
+    }
+    bi_trim(mut out)
+    out
+}
+
+/// Fast word-wise Knuth Algorithm D remainder `a % m` over little-endian `u64` limbs.
+priv fn bi_rem(a: [u64], m: [u64]) -> Vec<u64> {
+    let n: u64 = m.len()
+    if n == 0 {
+        return Vec.new<u64>()
+    }
+    let u_len: u64 = a.len()
+    if !bi_ge(a, m) {
+        let copy: Vec<u64> = Vec.with_capacity<u64>(u_len)
+        for i in 0..u_len {
+            copy.push(a[i])
+        }
+        return copy
+    }
+    if n == 1 {
+        let d: u64 = m[0]
+        let rem: u64 = 0
+        let i: u64 = u_len
+        while i > 0 {
+            i -= 1
+            let (_, r) = bi_div_rem_2by1(rem, a[i], d)
+            rem = r
+        }
+        let out: Vec<u64> = Vec.new<u64>()
+        if rem != 0 {
+            out.push(rem)
+        }
+        return out
+    }
+
+    // D1: Normalize divisor `vn[0..n]` and dividend `un[0..=u_len]` by `shift = clz(m[n-1])`.
+    let shift: u64 = std.u64.leading_zeros(m[n - 1])
+    let vn: Vec<u64> = Vec.filled<u64>(n, 0)
+    let un: Vec<u64> = Vec.filled<u64>(u_len + 1, 0)
+    if shift == 0 {
+        for i in 0..n {
+            vn[i] = m[i]
+        }
+        for i in 0..u_len {
+            un[i] = a[i]
+        }
+    } else {
+        let inv: u64 = 64 - shift
+        let vi: u64 = n - 1
+        while vi > 0 {
+            vn[vi] = (m[vi] << shift) | (m[vi - 1] >> inv)
+            vi -= 1
+        }
+        vn[0] = m[0] << shift
+
+        un[u_len] = a[u_len - 1] >> inv
+        let ui: u64 = u_len - 1
+        while ui > 0 {
+            un[ui] = (a[ui] << shift) | (a[ui - 1] >> inv)
+            ui -= 1
+        }
+        un[0] = a[0] << shift
+    }
+
+    let v1: u64 = vn[n - 1]
+    let v0: u64 = vn[n - 2]
+    let steps: u64 = u_len - n
+    let step: u64 = 0
+    while step <= steps {
+        let j: u64 = steps - step
+        let u_hi: u64 = un[j + n]
+        let u_lo: u64 = un[j + n - 1]
+        let u_next: u64 = un[j + n - 2]
+
+        // D3: Estimate trial quotient `q_hat` and remainder `r_hat`.
+        let q_hat: u64 = 0
+        let r_hat: u64 = 0
+        let r_overflow: bool = false
+        if u_hi >= v1 {
+            q_hat = std.u64.MAX
+            let (rh, ov) = std.u64.carrying_add(u_lo, v1, false)
+            r_hat = rh
+            r_overflow = ov
+        } else {
+            let (qh, rh) = bi_div_rem_2by1(u_hi, u_lo, v1)
+            q_hat = qh
+            r_hat = rh
+        }
+
+        while !r_overflow && bi_wide_mul_gt(q_hat, v0, r_hat, u_next) {
+            q_hat -= 1
+            let (rh, ov) = std.u64.carrying_add(r_hat, v1, false)
+            r_hat = rh
+            r_overflow = ov
+        }
+
+        // D4: Multiply and subtract `un[j..=j+n] -= q_hat * vn[0..n]`.
+        let mul_carry: u64 = 0
+        let sub_borrow: bool = false
+        for i in 0..n {
+            let (p_lo, p_hi) = bi_mac(0, q_hat, vn[i], mul_carry)
+            mul_carry = p_hi
+            let (diff, brw) = std.u64.borrowing_sub(un[j + i], p_lo, sub_borrow)
+            un[j + i] = diff
+            sub_borrow = brw
+        }
+        let (top_diff, underflow) = std.u64.borrowing_sub(un[j + n], mul_carry, sub_borrow)
+        un[j + n] = top_diff
+
+        // D5/D6: Rare add-back if `q_hat` was 1 too large.
+        if underflow {
+            let add_carry: bool = false
+            for i in 0..n {
+                let (sum, cr) = std.u64.carrying_add(un[j + i], vn[i], add_carry)
+                un[j + i] = sum
+                add_carry = cr
+            }
+            un[j + n] = un[j + n].wrapping_add(if add_carry { 1 } else { 0 })
+        }
+        step += 1
+    }
+
+    // D8: Unnormalize remainder `un[0..n] >> shift`.
+    let rem: Vec<u64> = Vec.filled<u64>(n, 0)
+    if shift == 0 {
+        for i in 0..n {
+            rem[i] = un[i]
+        }
+    } else {
+        let inv: u64 = 64 - shift
+        for i in 0..(n - 1) {
+            rem[i] = (un[i] >> shift) | (un[i + 1] << inv)
+        }
+        rem[n - 1] = un[n - 1] >> shift
+    }
+    bi_trim(mut rem)
+    rem
+}
+
+priv fn bi_mod_pow(base: [u64], exp: [u64], modulus: [u64]) -> Vec<u64> {
+    if modulus.len() == 0 || (modulus.len() == 1 && modulus[0] == 1) {
+        return Vec.new<u64>()
+    }
+    let b: Vec<u64> = bi_rem(base, modulus)
+    let bits: u64 = bi_bit_len(exp)
+    if bits == 0 {
+        let one: Vec<u64> = Vec.with_capacity<u64>(1)
+        one.push(1)
+        return one
+    }
+    let result: Vec<u64> = Vec.with_capacity<u64>(b.len())
+    for k in 0..b.len() {
+        result.push(b[k])
+    }
+    let i: u64 = bits - 1
+    while i > 0 {
+        i -= 1
+        let sq: Vec<u64> = bi_mul(result, result)
+        result = bi_rem(sq, modulus)
+        if bi_get_bit(exp, i) {
+            let pr: Vec<u64> = bi_mul(result, b)
+            result = bi_rem(pr, modulus)
+        }
+    }
+    result
+}
+
+priv fn read_small_u256(input: [u8], start: u64, len: u64) -> blood_u256.U256 {
+    if len == 0 || start >= input.len() {
+        return blood_u256.ZERO
+    }
+    let buf: [u8; 32] = [0u8; 32]
+    let avail: u64 = input.len() - start
+    let copy_n: u64 = if avail < len { avail } else { len }
+    let dest_start: u64 = 32 - len
+    for i in 0..copy_n {
+        buf[dest_start + i] = input[start + i]
+    }
+    blood_u256.U256.from_be_bytes(buf) ?? blood_u256.ZERO
+}
+
+priv fn precompile_modexp(spec: SpecId, input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    let base_len_u256: blood_u256.U256 = read_u256_padded(input, 0)
+    let exp_len_u256: blood_u256.U256 = read_u256_padded(input, 32)
+    let mod_len_u256: blood_u256.U256 = read_u256_padded(input, 64)
+
+    if base_len_u256.is_zero() && mod_len_u256.is_zero() {
+        let min_cost: u64 = if spec.has_cancun() { 200 } else { 0 }
+        if gas_limit < min_cost {
+            return PrecompileOutcome.OutOfGas
+        }
+        return PrecompileOutcome.Ok { gas_used: min_cost, output: Vec.new<u8>() }
+    }
+
+    // Compute exact EIP-2565 / EIP-198 gas FIRST in checked U256 (no arbitrary length cap before gas check).
+    let exp_head: blood_u256.U256 = read_exp_head(input, base_len_u256, exp_len_u256)
+    let cost: u64 = modexp_gas(spec, base_len_u256, exp_len_u256, mod_len_u256, exp_head)
+        ?? return PrecompileOutcome.OutOfGas
+    if gas_limit < cost {
+        return PrecompileOutcome.OutOfGas
+    }
+
+    if mod_len_u256.is_zero() {
+        return PrecompileOutcome.Ok { gas_used: cost, output: Vec.new<u8>() }
+    }
+
+    let base_len: u64 = u256_to_u64_opt(base_len_u256) ?? return PrecompileOutcome.OutOfGas
+    let exp_len: u64 = u256_to_u64_opt(exp_len_u256) ?? return PrecompileOutcome.OutOfGas
+    let mod_len: u64 = u256_to_u64_opt(mod_len_u256) ?? return PrecompileOutcome.OutOfGas
+
+    // Overflow-safe operand offsets (any offset overflowing u64 is past input.len() -> all zeros).
+    let exp_start: u64 = if base_len > std.u64.MAX - 96 {
+        input.len()
+    } else {
+        96 + base_len
+    }
+    let mod_start: u64 = if exp_start >= input.len() || exp_len > std.u64.MAX - exp_start {
+        input.len()
+    } else {
+        exp_start + exp_len
+    }
+
+    // Fast path for <= 32-byte inputs using `blood_u256.mod_pow` (zero heap temp buffers).
+    if base_len <= 32 && exp_len <= 32 && mod_len <= 32 {
+        let m: blood_u256.U256 = read_small_u256(input, mod_start, mod_len)
+        if m.is_zero() {
+            return PrecompileOutcome.Ok { gas_used: cost, output: Vec.filled<u8>(mod_len, 0u8) }
+        }
+        let b: blood_u256.U256 = read_small_u256(input, 96, base_len)
+        let e: blood_u256.U256 = read_small_u256(input, exp_start, exp_len)
+        let r: blood_u256.U256 = blood_u256.mod_pow(b, e, m)
+        let r_be: [u8; 32] = r.to_be_bytes()
+        let out: Vec<u8> = Vec.with_capacity<u8>(mod_len)
+        for i in (32 - mod_len)..32 {
+            out.push(r_be[i])
+        }
+        return PrecompileOutcome.Ok { gas_used: cost, output: move out }
+    }
+
+    // Decode modulus first; if modulus == 0 or 1, return zero bytes without touching base/exp!
+    let bi_mod: Vec<u64> = bi_from_padded_be_slice(input, mod_start, mod_len)
+    if bi_mod.len() == 0 || (bi_mod.len() == 1 && bi_mod[0] == 1) {
+        return PrecompileOutcome.Ok { gas_used: cost, output: Vec.filled<u8>(mod_len, 0u8) }
+    }
+
+    // Decode exponent directly without allocating trailing zero-padded bytes.
+    let bi_exp: Vec<u64> = bi_from_padded_be_slice(input, exp_start, exp_len)
+    if bi_exp.len() == 0 {
+        // base^0 mod m == 1 (since m > 1).
+        let one_out: Vec<u8> = Vec.filled<u8>(mod_len, 0u8)
+        one_out[mod_len - 1] = 1u8
+        return PrecompileOutcome.Ok { gas_used: cost, output: move one_out }
+    }
+
+    let bi_base: Vec<u64> = bi_from_padded_be_slice(input, 96, base_len)
+    let bi_res: Vec<u64> = bi_mod_pow(bi_base, bi_exp, bi_mod)
+    let out: Vec<u8> = bi_to_be_bytes(bi_res, mod_len)
+    PrecompileOutcome.Ok { gas_used: cost, output: move out }
+}
