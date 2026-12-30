@@ -8,5 +8,13 @@ Lock {
       commit: "48dba26c6ce6c82517aa1d5cad4c77cfa0f56e98"
       hash: "blake3:d250a60c71b1a724deb794835d6c440b632f39e557479866b0d2a5ff3134ed17"
     }
+    LockedDep {
+      name: "blood_u256"
+      url: "https://github.com/jackrdye/blood-u256"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "93392f26eab7e32102560a493c4627db724191f7"
+      hash: "blake3:b84fa9f097002f102574657b6746c106b209f681be3a48ded1d632361eeaf448"
+    }
   ]
 }

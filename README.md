@@ -148,9 +148,9 @@ Verified on Apple M4 Max (`macos-arm64`, Blood `0.0.28 #43475fb3`):
 | **Capability Isolation** | Root `blood_evm` & `wasm/`: **`caps: []`** · `cli/`: `caps: [.Stdio, .Env, .Fs]` (zero `.Net`) · zero floats · zero FFI |
 | **Official Ethereum Vectors** | **`61 / 61` official `ethereum/legacytests` VMTests PASSED** (exact gas, output, storage, balance, nonce, code, RLP-Keccak logs hash) |
 | **Rust `revm` Parity** | **5 / 5** Cancun workloads match `revm v19.7.0` bit-for-bit on `tx_gas`, `exec_gas`, and 32-byte `out` |
-| **Checks & Sanitizers** | `blood check --all-errors` · **`0` lint findings** · **44/44** tests across default, `-O3` native, `--guard=underflow`, and `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (`6,765` random-bytecode gas/stack cases + `11,521` `STATICCALL` write-impossibility cases + `712` `U256` cases = **18,998** cases) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **86.98%** (**1,022 / 1,175** killed, **0 unviable**; core-only **85.64%**: `evm.blood` 100%, `state.blood` 100%, `types.blood` 100%, `interpreter.blood` 93.15%) |
+| **Checks & Sanitizers** | `blood check --all-errors` · **`0` lint findings** · **35/35** workspace tests across default, `-O3` native, `--guard=underflow`, and `--asan` (plus 9/9 in [`blood-u256`](https://github.com/jackrdye/blood-u256)) |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (`6,765` random-bytecode gas/stack cases + `11,521` `STATICCALL` write-impossibility cases = **18,286** EVM fuzz cases) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **85.64%** core (**829 / 968** killed, **0 unviable**; **86.98%** / `1,022 / 1,175` including `blood-u256`; `evm.blood` 100%, `state.blood` 100%, `types.blood` 100%, `interpreter.blood` 93.15%) |
 | **Binary & WASM Footprint** | Native CLI (`--release --opt 3 --lto full`): **423 KiB** · 0-import WASM (`--opt z --lto full`): **112.4 KiB** (`imports = []`) |
 
 ```sh
