@@ -78,6 +78,27 @@ Every workload executes **identical Cancun EVM bytecode** and asserts bit-for-bi
 
 ## Quickstart
 
+### Use in your Blood project
+
+Add the `caps: []` `blood_evm` library to your `package.blood`:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_evm"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-evm"
+            tag: "v0.2.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_evm
+```
+
 ### 1. Reproduce `16,847 / 16,847` official Ethereum `execution-spec-tests v5.4.0` Cancun StateTests (~2s)
 
 ```sh
@@ -203,7 +224,7 @@ blood test --fuzz 5s
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Concrete failing bytecode / Ethereum state-test JSON reproducers are the highest-value contribution.
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md). Concrete failing bytecode / Ethereum state-test JSON reproducers are the highest-value contribution.
 
 ## License
 
