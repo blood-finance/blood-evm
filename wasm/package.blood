@@ -1,6 +1,6 @@
 Package {
     name: "blood_evm_wasm"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
     ffi: Ffi {
         symbols: ["evm_run_cancun_fib", "evm_exec_bytecode"]

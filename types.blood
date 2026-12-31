@@ -111,6 +111,7 @@ pub struct BlockEnv {
     pub basefee: blood_u256.U256
     pub blob_basefee: blood_u256.U256
     pub block_hashes: Map<u64, B256>
+    pub synthetic_block_hashes: bool
 }
 
 pub fn BlockEnv.default() -> BlockEnv {
@@ -124,6 +125,7 @@ pub fn BlockEnv.default() -> BlockEnv {
         basefee: blood_u256.ZERO,
         blob_basefee: blood_u256.ONE,
         block_hashes: Map.new<u64, B256>(),
+        synthetic_block_hashes: false,
     }
 }
 
@@ -143,6 +145,9 @@ pub struct TxEnv {
     pub data: Vec<u8>
     pub gas_limit: u64
     pub gas_price: blood_u256.U256
+    pub max_priority_fee_per_gas: Option<blood_u256.U256>
+    pub max_fee_per_blob_gas: Option<blood_u256.U256>
+    pub is_type4_tx: bool
     pub nonce: u64
     pub access_list: Vec<AccessListItem>
     pub blob_hashes: Vec<B256>
@@ -157,6 +162,9 @@ pub fn TxEnv.default() -> TxEnv {
         data: Vec.new<u8>(),
         gas_limit: 30_000_000,
         gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
         nonce: 0,
         access_list: Vec.new<AccessListItem>(),
         blob_hashes: Vec.new<B256>(),
@@ -223,6 +231,7 @@ pub struct TraceStep {
 /// Full result returned by `execute_frame` and `transact`.
 pub struct ExecutionResult {
     pub outcome: ExecutionOutcome
+    pub tx_invalid: bool
     pub gas_used: u64
     pub gas_refunded: u64
     pub gas_remaining: u64
@@ -456,33 +465,49 @@ impl std.Show for B256 {
 // Ethereum RLP-Keccak Logs Hash & Contract Address Derivation
 // =============================================================================
 
-/// Computes the canonical Ethereum VMTests logs hash:
-/// `keccak256(rlp([[address_20, [topic_32, ...], data], ...]))`.
+priv fn logs_push_rlp_header(mut out: Vec<u8>, payload_len: u64, short_base: u8) {
+    if payload_len < 56 {
+        out.push(short_base + payload_len.to_u8())
+    } else {
+        let len_bytes: Vec<u8> = blood_eth_abi.encode_u64_minimal(payload_len)
+        out.push((short_base + 55u8) + len_bytes.len().to_u8())
+        out.push_bytes(len_bytes)
+    }
+}
+
+priv fn logs_push_rlp_bytes(mut out: Vec<u8>, data: [u8]) {
+    let n: u64 = data.len()
+    if n == 1 && data[0] < 0x80u8 {
+        out.push(data[0])
+    } else {
+        logs_push_rlp_header(mut out, n, 0x80u8)
+        out.push_bytes(data)
+    }
+}
+
+/// Computes the canonical Ethereum logs hash:
+/// `keccak256(rlp([[address_20, [topic_32, ...], data], ...]))` with no arbitrary size cap.
 pub fn compute_logs_hash(logs: [Log]) -> [u8; 32] {
-    let outer_items: Vec<blood_eth_abi.RlpItem> = Vec.with_capacity<blood_eth_abi.RlpItem>(logs.len())
+    let outer_payload: Vec<u8> = Vec.new<u8>()
     for i in 0..logs.len() {
         let addr_arr: [u8; 20] = logs[i].address.to_bytes()
-        let addr_vec: Vec<u8> = Vec.with_capacity<u8>(20)
-        addr_vec.push_bytes(addr_arr)
-
-        let topic_items: Vec<blood_eth_abi.RlpItem> = Vec.with_capacity<blood_eth_abi.RlpItem>(logs[i].topics.len())
+        let topics_payload: Vec<u8> = Vec.with_capacity<u8>(logs[i].topics.len() * 33)
         for ti in 0..logs[i].topics.len() {
             let tb: [u8; 32] = logs[i].topics[ti].to_bytes()
-            let tv: Vec<u8> = Vec.with_capacity<u8>(32)
-            tv.push_bytes(tb)
-            topic_items.push(blood_eth_abi.RlpItem.Bytes(move tv))
+            logs_push_rlp_bytes(mut topics_payload, tb)
         }
+        let log_payload: Vec<u8> = Vec.with_capacity<u8>(24 + topics_payload.len() + logs[i].data.len() + 16)
+        logs_push_rlp_bytes(mut log_payload, addr_arr)
+        logs_push_rlp_header(mut log_payload, topics_payload.len(), 0xC0u8)
+        log_payload.push_bytes(topics_payload)
+        logs_push_rlp_bytes(mut log_payload, logs[i].data)
 
-        let data_vec: Vec<u8> = Vec.with_capacity<u8>(logs[i].data.len())
-        data_vec.push_bytes(logs[i].data)
-
-        let log_fields: Vec<blood_eth_abi.RlpItem> = Vec.with_capacity<blood_eth_abi.RlpItem>(3)
-        log_fields.push(blood_eth_abi.RlpItem.Bytes(move addr_vec))
-        log_fields.push(blood_eth_abi.RlpItem.List(move topic_items))
-        log_fields.push(blood_eth_abi.RlpItem.Bytes(move data_vec))
-        outer_items.push(blood_eth_abi.RlpItem.List(move log_fields))
+        logs_push_rlp_header(mut outer_payload, log_payload.len(), 0xC0u8)
+        outer_payload.push_bytes(log_payload)
     }
-    let encoded: Vec<u8> = blood_eth_abi.encode_rlp(blood_eth_abi.RlpItem.List(move outer_items)) ?? Vec.new<u8>()
+    let encoded: Vec<u8> = Vec.with_capacity<u8>(outer_payload.len() + 9)
+    logs_push_rlp_header(mut encoded, outer_payload.len(), 0xC0u8)
+    encoded.push_bytes(outer_payload)
     keccak256(encoded)
 }
 

@@ -1,0 +1,1480 @@
+namespace blood_evm
+
+// Pure-Blood, zero-capability (`caps: []`) BN254 (`alt_bn128`) elliptic curve and
+// optimal Ate pairing precompiles for Ethereum:
+// - `0x06` `ecAdd` (EIP-196)
+// - `0x07` `ecMul` (EIP-196)
+// - `0x08` `ecPairing` (EIP-197)
+//
+// Curves & Field Tower:
+// - `F_p`: `p = 21888242871839275222246405745257275088696311157297823662689037894645226208583`
+//   (4x64-bit CIOS/SOS Montgomery arithmetic with 2 spare top bits -> zero carry limb)
+// - `G1`: `E(F_p): y^2 = x^3 + 3`, prime order `r`
+// - `F_{p^2} = F_p[u] / (u^2 + 1)`
+// - `G2`: `E'(F_{p^2}): y^2 = x^3 + 3 / (9 + u)` (EIP-197 wire order: `(x_im, x_re, y_im, y_re)`)
+//   with exact 63-bit Frobenius subgroup membership verification `[x+1]Q + psi([x]Q) + psi^2([x]Q) == psi^3([2x]Q)`
+// - `F_{p^6} = F_{p^2}[v] / (v^3 - (9 + u))`
+// - `F_{p^{12}} = F_{p^6}[w] / (w^2 - v)` with Granger-Scott cyclotomic squaring, sparse `034` line
+//   multiplication, 2-NAF Miller loop (`6x + 2`), and exact Devegili-Scott-Dahab final exponentiation.
+
+// =============================================================================
+// Gas Constants (EIP-1108 Istanbul/Cancun & Byzantium/Constantinople)
+// =============================================================================
+
+pub const BN254_ECADD_GAS_CANCUN: u64 = 150
+pub const BN254_ECADD_GAS_BYZANTIUM: u64 = 500
+pub const BN254_ECMUL_GAS_CANCUN: u64 = 6000
+pub const BN254_ECMUL_GAS_BYZANTIUM: u64 = 40000
+pub const BN254_PAIRING_BASE_GAS_CANCUN: u64 = 45000
+pub const BN254_PAIRING_PER_PAIR_GAS_CANCUN: u64 = 34000
+pub const BN254_PAIRING_BASE_GAS_BYZANTIUM: u64 = 100000
+pub const BN254_PAIRING_PER_PAIR_GAS_BYZANTIUM: u64 = 80000
+
+// =============================================================================
+// BN254 Field F_p (4x u64 Limbs in Montgomery Form, R = 2^256 mod p)
+// =============================================================================
+
+/// Field prime `p = 0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47`.
+const BN254_P0: u64 = 0x3c20_8c16_d87c_fd47u64
+const BN254_P1: u64 = 0x9781_6a91_6871_ca8du64
+const BN254_P2: u64 = 0xb850_45b6_8181_585du64
+const BN254_P3: u64 = 0x3064_4e72_e131_a029u64
+
+/// `-p^(-1) mod 2^64`.
+const BN254_INV: u64 = 0x87d2_0782_e486_6389u64
+
+/// `p - 2` (for Fermat inversion `a^(p - 2) mod p`).
+const BN254_PM2_0: u64 = 0x3c20_8c16_d87c_fd45u64
+const BN254_PM2_1: u64 = 0x9781_6a91_6871_ca8du64
+const BN254_PM2_2: u64 = 0xb850_45b6_8181_585du64
+const BN254_PM2_3: u64 = 0x3064_4e72_e131_a029u64
+
+/// BN254 field element in Montgomery representation (`a * 2^256 mod p`, canonical in `[0, p)`).
+@derive(Copy, Eq)
+priv struct Bn254Fp {
+    w0: u64
+    w1: u64
+    w2: u64
+    w3: u64
+}
+
+const BN254_FP_ZERO: Bn254Fp = Bn254Fp { w0: 0, w1: 0, w2: 0, w3: 0 }
+
+/// `R = 2^256 mod p` (Montgomery representation of `1`).
+const BN254_FP_ONE: Bn254Fp = Bn254Fp {
+    w0: 0xd35d_438d_c58f_0d9du64,
+    w1: 0x0a78_eb28_f5c7_0b3du64,
+    w2: 0x666e_a36f_7879_462cu64,
+    w3: 0x0e0a_77c1_9a07_df2fu64,
+}
+
+/// `R^2 = 2^512 mod p` (for `to_mont`).
+const BN254_FP_R2: Bn254Fp = Bn254Fp {
+    w0: 0xf32c_fc5b_538a_fa89u64,
+    w1: 0xb5e7_1911_d445_01fbu64,
+    w2: 0x47ab_1eff_0a41_7ff6u64,
+    w3: 0x06d8_9f71_cab8_351fu64,
+}
+
+/// `3 * R mod p` (curve equation constant `b = 3` for `G1`).
+const BN254_FP_THREE: Bn254Fp = Bn254Fp {
+    w0: 0x7a17_caa9_50ad_28d7u64,
+    w1: 0x1f6a_c17a_e155_21b9u64,
+    w2: 0x334b_ea4e_696b_d284u64,
+    w3: 0x2a1f_6744_ce17_9d8eu64,
+}
+
+@inline
+priv fn bn254_mac(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let p_lo: u64 = a.wrapping_mul(b)
+    let p_hi: u64 = std.u64.mul_hi(a, b)
+    let (s1, c1) = std.u64.carrying_add(p_lo, acc, false)
+    let (s2, c2) = std.u64.carrying_add(s1, carry, false)
+    let hi: u64 = p_hi
+        .wrapping_add(if c1 { 1 } else { 0 })
+        .wrapping_add(if c2 { 1 } else { 0 })
+    (s2, hi)
+}
+
+@inline
+priv fn bn254_fp_sub_if_ge_p(t0: u64, t1: u64, t2: u64, t3: u64) -> Bn254Fp {
+    let (d0, b0) = std.u64.borrowing_sub(t0, BN254_P0, false)
+    let (d1, b1) = std.u64.borrowing_sub(t1, BN254_P1, b0)
+    let (d2, b2) = std.u64.borrowing_sub(t2, BN254_P2, b1)
+    let (d3, b3) = std.u64.borrowing_sub(t3, BN254_P3, b2)
+    if b3 {
+        Bn254Fp { w0: t0, w1: t1, w2: t2, w3: t3 }
+    } else {
+        Bn254Fp { w0: d0, w1: d1, w2: d2, w3: d3 }
+    }
+}
+
+@inline
+priv fn bn254_fp_is_zero(a: Bn254Fp) -> bool {
+    (a.w0 | a.w1 | a.w2 | a.w3) == 0
+}
+
+@inline
+priv fn bn254_fp_add(a: Bn254Fp, b: Bn254Fp) -> Bn254Fp {
+    // Since `p < 2^254`, `a + b < 2*p < 2^255`, so limb 3 never overflows.
+    let (s0, c0) = std.u64.carrying_add(a.w0, b.w0, false)
+    let (s1, c1) = std.u64.carrying_add(a.w1, b.w1, c0)
+    let (s2, c2) = std.u64.carrying_add(a.w2, b.w2, c1)
+    let (s3, _) = std.u64.carrying_add(a.w3, b.w3, c2)
+    bn254_fp_sub_if_ge_p(s0, s1, s2, s3)
+}
+
+@inline
+priv fn bn254_fp_double(a: Bn254Fp) -> Bn254Fp {
+    let s3: u64 = (a.w3 << 1) | (a.w2 >> 63)
+    let s2: u64 = (a.w2 << 1) | (a.w1 >> 63)
+    let s1: u64 = (a.w1 << 1) | (a.w0 >> 63)
+    let s0: u64 = a.w0 << 1
+    bn254_fp_sub_if_ge_p(s0, s1, s2, s3)
+}
+
+@inline
+priv fn bn254_fp_sub(a: Bn254Fp, b: Bn254Fp) -> Bn254Fp {
+    let (d0, b0) = std.u64.borrowing_sub(a.w0, b.w0, false)
+    let (d1, b1) = std.u64.borrowing_sub(a.w1, b.w1, b0)
+    let (d2, b2) = std.u64.borrowing_sub(a.w2, b.w2, b1)
+    let (d3, b3) = std.u64.borrowing_sub(a.w3, b.w3, b2)
+    if b3 {
+        let (r0, c0) = std.u64.carrying_add(d0, BN254_P0, false)
+        let (r1, c1) = std.u64.carrying_add(d1, BN254_P1, c0)
+        let (r2, c2) = std.u64.carrying_add(d2, BN254_P2, c1)
+        let (r3, _) = std.u64.carrying_add(d3, BN254_P3, c2)
+        Bn254Fp { w0: r0, w1: r1, w2: r2, w3: r3 }
+    } else {
+        Bn254Fp { w0: d0, w1: d1, w2: d2, w3: d3 }
+    }
+}
+
+@inline
+priv fn bn254_fp_neg(a: Bn254Fp) -> Bn254Fp {
+    if bn254_fp_is_zero(a) {
+        return a
+    }
+    let (d0, b0) = std.u64.borrowing_sub(BN254_P0, a.w0, false)
+    let (d1, b1) = std.u64.borrowing_sub(BN254_P1, a.w1, b0)
+    let (d2, b2) = std.u64.borrowing_sub(BN254_P2, a.w2, b1)
+    let (d3, _) = std.u64.borrowing_sub(BN254_P3, a.w3, b2)
+    Bn254Fp { w0: d0, w1: d1, w2: d2, w3: d3 }
+}
+
+/// Unrolled 4-limb CIOS Montgomery multiplication (`a * b * R^(-1) mod p`).
+/// Because `p < 2^254` (2 spare top bits), the 5th limb never overflows `u64`.
+priv fn bn254_fp_mul(a: Bn254Fp, b: Bn254Fp) -> Bn254Fp {
+    // Round 0 (ai = a.w0, initial t = 0)
+    let (r0, c0) = bn254_mac(0, a.w0, b.w0, 0)
+    let (r1, c1) = bn254_mac(0, a.w0, b.w1, c0)
+    let (r2, c2) = bn254_mac(0, a.w0, b.w2, c1)
+    let (r3, r4) = bn254_mac(0, a.w0, b.w3, c2)
+    let m0: u64 = r0.wrapping_mul(BN254_INV)
+    let (_, mc0) = bn254_mac(r0, m0, BN254_P0, 0)
+    let (t0, mc1) = bn254_mac(r1, m0, BN254_P1, mc0)
+    let (t1, mc2) = bn254_mac(r2, m0, BN254_P2, mc1)
+    let (t2, mc3) = bn254_mac(r3, m0, BN254_P3, mc2)
+    let t3: u64 = r4.wrapping_add(mc3)
+
+    // Round 1 (ai = a.w1)
+    let (r0, c0) = bn254_mac(t0, a.w1, b.w0, 0)
+    let (r1, c1) = bn254_mac(t1, a.w1, b.w1, c0)
+    let (r2, c2) = bn254_mac(t2, a.w1, b.w2, c1)
+    let (r3, r4) = bn254_mac(t3, a.w1, b.w3, c2)
+    let m1: u64 = r0.wrapping_mul(BN254_INV)
+    let (_, mc0) = bn254_mac(r0, m1, BN254_P0, 0)
+    let (t0, mc1) = bn254_mac(r1, m1, BN254_P1, mc0)
+    let (t1, mc2) = bn254_mac(r2, m1, BN254_P2, mc1)
+    let (t2, mc3) = bn254_mac(r3, m1, BN254_P3, mc2)
+    let t3: u64 = r4.wrapping_add(mc3)
+
+    // Round 2 (ai = a.w2)
+    let (r0, c0) = bn254_mac(t0, a.w2, b.w0, 0)
+    let (r1, c1) = bn254_mac(t1, a.w2, b.w1, c0)
+    let (r2, c2) = bn254_mac(t2, a.w2, b.w2, c1)
+    let (r3, r4) = bn254_mac(t3, a.w2, b.w3, c2)
+    let m2: u64 = r0.wrapping_mul(BN254_INV)
+    let (_, mc0) = bn254_mac(r0, m2, BN254_P0, 0)
+    let (t0, mc1) = bn254_mac(r1, m2, BN254_P1, mc0)
+    let (t1, mc2) = bn254_mac(r2, m2, BN254_P2, mc1)
+    let (t2, mc3) = bn254_mac(r3, m2, BN254_P3, mc2)
+    let t3: u64 = r4.wrapping_add(mc3)
+
+    // Round 3 (ai = a.w3)
+    let (r0, c0) = bn254_mac(t0, a.w3, b.w0, 0)
+    let (r1, c1) = bn254_mac(t1, a.w3, b.w1, c0)
+    let (r2, c2) = bn254_mac(t2, a.w3, b.w2, c1)
+    let (r3, r4) = bn254_mac(t3, a.w3, b.w3, c2)
+    let m3: u64 = r0.wrapping_mul(BN254_INV)
+    let (_, mc0) = bn254_mac(r0, m3, BN254_P0, 0)
+    let (t0, mc1) = bn254_mac(r1, m3, BN254_P1, mc0)
+    let (t1, mc2) = bn254_mac(r2, m3, BN254_P2, mc1)
+    let (t2, mc3) = bn254_mac(r3, m3, BN254_P3, mc2)
+    let t3: u64 = r4.wrapping_add(mc3)
+
+    bn254_fp_sub_if_ge_p(t0, t1, t2, t3)
+}
+
+/// Unrolled 4-limb SOS Montgomery squaring (`a^2 * R^(-1) mod p`, 26 muls vs 32).
+priv fn bn254_fp_sqr(a: Bn254Fp) -> Bn254Fp {
+    // Off-diagonal products
+    let (r1, c) = bn254_mac(0, a.w0, a.w1, 0)
+    let (r2, c) = bn254_mac(0, a.w0, a.w2, c)
+    let (r3, r4) = bn254_mac(0, a.w0, a.w3, c)
+
+    let (r3, c) = bn254_mac(r3, a.w1, a.w2, 0)
+    let (r4, r5) = bn254_mac(r4, a.w1, a.w3, c)
+
+    let (r5, r6) = bn254_mac(r5, a.w2, a.w3, 0)
+
+    // Double off-diagonal products
+    let r7: u64 = r6 >> 63
+    let r6: u64 = (r6 << 1) | (r5 >> 63)
+    let r5: u64 = (r5 << 1) | (r4 >> 63)
+    let r4: u64 = (r4 << 1) | (r3 >> 63)
+    let r3: u64 = (r3 << 1) | (r2 >> 63)
+    let r2: u64 = (r2 << 1) | (r1 >> 63)
+    let r1: u64 = r1 << 1
+
+    // Add diagonal squares
+    let (r0, c) = bn254_mac(0, a.w0, a.w0, 0)
+    let (r1, carry) = std.u64.carrying_add(r1, c, false)
+    let (r2, c) = bn254_mac(r2, a.w1, a.w1, if carry { 1 } else { 0 })
+    let (r3, carry) = std.u64.carrying_add(r3, c, false)
+    let (r4, c) = bn254_mac(r4, a.w2, a.w2, if carry { 1 } else { 0 })
+    let (r5, carry) = std.u64.carrying_add(r5, c, false)
+    let (r6, c) = bn254_mac(r6, a.w3, a.w3, if carry { 1 } else { 0 })
+    let (r7, _) = std.u64.carrying_add(r7, c, false)
+
+    // Montgomery reduction of (r0..r7)
+    let m0: u64 = r0.wrapping_mul(BN254_INV)
+    let (_, c) = bn254_mac(r0, m0, BN254_P0, 0)
+    let (r1, c) = bn254_mac(r1, m0, BN254_P1, c)
+    let (r2, c) = bn254_mac(r2, m0, BN254_P2, c)
+    let (r3, c) = bn254_mac(r3, m0, BN254_P3, c)
+    let (r4, c2) = std.u64.carrying_add(r4, c, false)
+
+    let m1: u64 = r1.wrapping_mul(BN254_INV)
+    let (_, c) = bn254_mac(r1, m1, BN254_P0, 0)
+    let (r2, c) = bn254_mac(r2, m1, BN254_P1, c)
+    let (r3, c) = bn254_mac(r3, m1, BN254_P2, c)
+    let (r4, c) = bn254_mac(r4, m1, BN254_P3, c)
+    let (r5, c2) = std.u64.carrying_add(r5, c, c2)
+
+    let m2: u64 = r2.wrapping_mul(BN254_INV)
+    let (_, c) = bn254_mac(r2, m2, BN254_P0, 0)
+    let (r3, c) = bn254_mac(r3, m2, BN254_P1, c)
+    let (r4, c) = bn254_mac(r4, m2, BN254_P2, c)
+    let (r5, c) = bn254_mac(r5, m2, BN254_P3, c)
+    let (r6, c2) = std.u64.carrying_add(r6, c, c2)
+
+    let m3: u64 = r3.wrapping_mul(BN254_INV)
+    let (_, c) = bn254_mac(r3, m3, BN254_P0, 0)
+    let (r4, c) = bn254_mac(r4, m3, BN254_P1, c)
+    let (r5, c) = bn254_mac(r5, m3, BN254_P2, c)
+    let (r6, c) = bn254_mac(r6, m3, BN254_P3, c)
+    let (r7, _) = std.u64.carrying_add(r7, c, c2)
+
+    bn254_fp_sub_if_ge_p(r4, r5, r6, r7)
+}
+
+@inline
+priv fn bn254_fp_to_mont(a: Bn254Fp) -> Bn254Fp {
+    bn254_fp_mul(a, BN254_FP_R2)
+}
+
+/// Montgomery reduction (`a * R^(-1) mod p`) converting from Montgomery form back to standard `[0, p)`.
+priv fn bn254_fp_from_mont(a: Bn254Fp) -> Bn254Fp {
+    let m0: u64 = a.w0.wrapping_mul(BN254_INV)
+    let (_, c) = bn254_mac(a.w0, m0, BN254_P0, 0)
+    let (r1, c) = bn254_mac(a.w1, m0, BN254_P1, c)
+    let (r2, c) = bn254_mac(a.w2, m0, BN254_P2, c)
+    let (r3, r4) = bn254_mac(a.w3, m0, BN254_P3, c)
+
+    let m1: u64 = r1.wrapping_mul(BN254_INV)
+    let (_, c) = bn254_mac(r1, m1, BN254_P0, 0)
+    let (r2, c) = bn254_mac(r2, m1, BN254_P1, c)
+    let (r3, c) = bn254_mac(r3, m1, BN254_P2, c)
+    let (r4, r5) = bn254_mac(r4, m1, BN254_P3, c)
+
+    let m2: u64 = r2.wrapping_mul(BN254_INV)
+    let (_, c) = bn254_mac(r2, m2, BN254_P0, 0)
+    let (r3, c) = bn254_mac(r3, m2, BN254_P1, c)
+    let (r4, c) = bn254_mac(r4, m2, BN254_P2, c)
+    let (r5, r6) = bn254_mac(r5, m2, BN254_P3, c)
+
+    let m3: u64 = r3.wrapping_mul(BN254_INV)
+    let (_, c) = bn254_mac(r3, m3, BN254_P0, 0)
+    let (r4, c) = bn254_mac(r4, m3, BN254_P1, c)
+    let (r5, c) = bn254_mac(r5, m3, BN254_P2, c)
+    let (r6, r7) = bn254_mac(r6, m3, BN254_P3, c)
+
+    bn254_fp_sub_if_ge_p(r4, r5, r6, r7)
+}
+
+/// Fermat modular inversion `a^(p - 2) mod p` in Montgomery form (`0 -> 0`).
+priv fn bn254_fp_inv(a: Bn254Fp) -> Bn254Fp {
+    if bn254_fp_is_zero(a) {
+        return BN254_FP_ZERO
+    }
+    // 4-bit fixed-window exponentiation by `p - 2` (254 bits -> 64 nibbles).
+    let tbl: [Bn254Fp; 16] = [BN254_FP_ONE; 16]
+    tbl[1] = a
+    for i in 2..16 {
+        tbl[i] = bn254_fp_mul(tbl[i - 1], a)
+    }
+
+    let acc: Bn254Fp = BN254_FP_ONE
+    let started: bool = false
+    let limbs: [u64; 4] = [BN254_PM2_0, BN254_PM2_1, BN254_PM2_2, BN254_PM2_3]
+    let li: u64 = 4
+    while li > 0 {
+        li -= 1
+        let w: u64 = limbs[li]
+        let ni: u64 = 16
+        while ni > 0 {
+            ni -= 1
+            let nib: u64 = (w >> (ni * 4)) & 0xFu64
+            if started {
+                acc = bn254_fp_sqr(acc)
+                acc = bn254_fp_sqr(acc)
+                acc = bn254_fp_sqr(acc)
+                acc = bn254_fp_sqr(acc)
+                if nib != 0 {
+                    acc = bn254_fp_mul(acc, tbl[nib])
+                }
+            } else if nib != 0 {
+                acc = tbl[nib]
+                started = true
+            }
+        }
+    }
+    acc
+}
+
+@inline
+priv fn bn254_load_be64(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 56)
+        | (b[off + 1].to_u64() << 48)
+        | (b[off + 2].to_u64() << 40)
+        | (b[off + 3].to_u64() << 32)
+        | (b[off + 4].to_u64() << 24)
+        | (b[off + 5].to_u64() << 16)
+        | (b[off + 6].to_u64() << 8)
+        | b[off + 7].to_u64()
+}
+
+@inline
+priv fn bn254_store_be64(mut out: Vec<u8>, off: u64, v: u64) {
+    out[off] = ((v >> 56) & 0xFFu64).to_u8()
+    out[off + 1] = ((v >> 48) & 0xFFu64).to_u8()
+    out[off + 2] = ((v >> 40) & 0xFFu64).to_u8()
+    out[off + 3] = ((v >> 32) & 0xFFu64).to_u8()
+    out[off + 4] = ((v >> 24) & 0xFFu64).to_u8()
+    out[off + 5] = ((v >> 16) & 0xFFu64).to_u8()
+    out[off + 6] = ((v >> 8) & 0xFFu64).to_u8()
+    out[off + 7] = (v & 0xFFu64).to_u8()
+}
+
+/// Decodes a 32-byte big-endian field element at `b[off..off+32]`, returning `.None` if `>= p`.
+priv fn bn254_fp_from_be_checked(b: [u8], off: u64) -> Option<Bn254Fp> {
+    let w3: u64 = bn254_load_be64(b, off)
+    let w2: u64 = bn254_load_be64(b, off + 8)
+    let w1: u64 = bn254_load_be64(b, off + 16)
+    let w0: u64 = bn254_load_be64(b, off + 24)
+    let (_, b0) = std.u64.borrowing_sub(w0, BN254_P0, false)
+    let (_, b1) = std.u64.borrowing_sub(w1, BN254_P1, b0)
+    let (_, b2) = std.u64.borrowing_sub(w2, BN254_P2, b1)
+    let (_, b3) = std.u64.borrowing_sub(w3, BN254_P3, b2)
+    if !b3 {
+        // `value >= p`: invalid canonical field element.
+        return .None
+    }
+    .Some(bn254_fp_to_mont(Bn254Fp { w0, w1, w2, w3 }))
+}
+
+priv fn bn254_fp_write_be(a: Bn254Fp, mut out: Vec<u8>, off: u64) {
+    let std_a: Bn254Fp = bn254_fp_from_mont(a)
+    bn254_store_be64(mut out, off, std_a.w3)
+    bn254_store_be64(mut out, off + 8, std_a.w2)
+    bn254_store_be64(mut out, off + 16, std_a.w1)
+    bn254_store_be64(mut out, off + 24, std_a.w0)
+}
+
+// =============================================================================
+// Quadratic Extension Field F_{p^2} = F_p[u] / (u^2 + 1)
+// =============================================================================
+
+@derive(Copy, Eq)
+priv struct Bn254Fq2 {
+    c0: Bn254Fp
+    c1: Bn254Fp
+}
+
+const BN254_FQ2_ZERO: Bn254Fq2 = Bn254Fq2 { c0: BN254_FP_ZERO, c1: BN254_FP_ZERO }
+const BN254_FQ2_ONE: Bn254Fq2 = Bn254Fq2 { c0: BN254_FP_ONE, c1: BN254_FP_ZERO }
+
+/// Twisted curve constant `b' = 3 / (9 + u)` in Montgomery form.
+const BN254_B2: Bn254Fq2 = Bn254Fq2 {
+    c0: Bn254Fp {
+        w0: 0x3bf9_38e3_77b8_02a8u64,
+        w1: 0x020b_1b27_3633_535du64,
+        w2: 0x26b7_edf0_4975_5260u64,
+        w3: 0x2514_c632_4384_a86du64,
+    },
+    c1: Bn254Fp {
+        w0: 0x38e7_eccc_d1dc_ff67u64,
+        w1: 0x65f0_b37d_93ce_0d3eu64,
+        w2: 0xd749_d0dd_22ac_00aau64,
+        w3: 0x0141_b9ce_4a68_8d4du64,
+    },
+}
+
+/// `3 * b' = 9 / (9 + u)` in Montgomery form (used in homogeneous G2 Miller doubling).
+const BN254_B2_3: Bn254Fq2 = Bn254Fq2 {
+    c0: Bn254Fp {
+        w0: 0x3baa_927c_b62e_0d6au64,
+        w1: 0xd71e_7c52_d1b6_64fdu64,
+        w2: 0x0387_3e63_d95d_4664u64,
+        w3: 0x0e75_b5b1_082a_b8f4u64,
+    },
+    c1: Bn254Fp {
+        w0: 0xaab7_c666_7596_fe35u64,
+        w1: 0x31d2_1a78_bb6a_27bau64,
+        w2: 0x85dd_7297_6804_01ffu64,
+        w3: 0x03c5_2d6a_df39_a7e9u64,
+    },
+}
+
+@inline
+priv fn bn254_fq2_is_zero(a: Bn254Fq2) -> bool {
+    bn254_fp_is_zero(a.c0) && bn254_fp_is_zero(a.c1)
+}
+
+@inline
+priv fn bn254_fq2_add(a: Bn254Fq2, b: Bn254Fq2) -> Bn254Fq2 {
+    Bn254Fq2 { c0: bn254_fp_add(a.c0, b.c0), c1: bn254_fp_add(a.c1, b.c1) }
+}
+
+@inline
+priv fn bn254_fq2_double(a: Bn254Fq2) -> Bn254Fq2 {
+    Bn254Fq2 { c0: bn254_fp_double(a.c0), c1: bn254_fp_double(a.c1) }
+}
+
+@inline
+priv fn bn254_fq2_sub(a: Bn254Fq2, b: Bn254Fq2) -> Bn254Fq2 {
+    Bn254Fq2 { c0: bn254_fp_sub(a.c0, b.c0), c1: bn254_fp_sub(a.c1, b.c1) }
+}
+
+@inline
+priv fn bn254_fq2_neg(a: Bn254Fq2) -> Bn254Fq2 {
+    Bn254Fq2 { c0: bn254_fp_neg(a.c0), c1: bn254_fp_neg(a.c1) }
+}
+
+@inline
+priv fn bn254_fq2_conj(a: Bn254Fq2) -> Bn254Fq2 {
+    Bn254Fq2 { c0: a.c0, c1: bn254_fp_neg(a.c1) }
+}
+
+@inline
+priv fn bn254_fq2_mul_fp(a: Bn254Fq2, s: Bn254Fp) -> Bn254Fq2 {
+    Bn254Fq2 { c0: bn254_fp_mul(a.c0, s), c1: bn254_fp_mul(a.c1, s) }
+}
+
+/// Multiplies `a` by the cubic/sextic non-residue `xi = 9 + u` using additions only.
+@inline
+priv fn bn254_fq2_mul_xi(a: Bn254Fq2) -> Bn254Fq2 {
+    let a0_2: Bn254Fp = bn254_fp_double(a.c0)
+    let a0_4: Bn254Fp = bn254_fp_double(a0_2)
+    let a0_8: Bn254Fp = bn254_fp_double(a0_4)
+    let a0_9: Bn254Fp = bn254_fp_add(a0_8, a.c0)
+
+    let a1_2: Bn254Fp = bn254_fp_double(a.c1)
+    let a1_4: Bn254Fp = bn254_fp_double(a1_2)
+    let a1_8: Bn254Fp = bn254_fp_double(a1_4)
+    let a1_9: Bn254Fp = bn254_fp_add(a1_8, a.c1)
+
+    Bn254Fq2 {
+        c0: bn254_fp_sub(a0_9, a.c1),
+        c1: bn254_fp_add(a.c0, a1_9),
+    }
+}
+
+/// Karatsuba `F_{p^2}` multiplication (3 `F_p` muls).
+@inline
+priv fn bn254_fq2_mul(a: Bn254Fq2, b: Bn254Fq2) -> Bn254Fq2 {
+    let v0: Bn254Fp = bn254_fp_mul(a.c0, b.c0)
+    let v1: Bn254Fp = bn254_fp_mul(a.c1, b.c1)
+    let s: Bn254Fp = bn254_fp_mul(bn254_fp_add(a.c0, a.c1), bn254_fp_add(b.c0, b.c1))
+    Bn254Fq2 {
+        c0: bn254_fp_sub(v0, v1),
+        c1: bn254_fp_sub(bn254_fp_sub(s, v0), v1),
+    }
+}
+
+/// Fast `F_{p^2}` squaring (2 `F_p` muls).
+@inline
+priv fn bn254_fq2_sqr(a: Bn254Fq2) -> Bn254Fq2 {
+    let ab: Bn254Fp = bn254_fp_mul(a.c0, a.c1)
+    let c0: Bn254Fp = bn254_fp_mul(bn254_fp_add(a.c0, a.c1), bn254_fp_sub(a.c0, a.c1))
+    Bn254Fq2 { c0, c1: bn254_fp_double(ab) }
+}
+
+priv fn bn254_fq2_inv(a: Bn254Fq2) -> Bn254Fq2 {
+    let norm: Bn254Fp = bn254_fp_add(bn254_fp_sqr(a.c0), bn254_fp_sqr(a.c1))
+    let inv_norm: Bn254Fp = bn254_fp_inv(norm)
+    Bn254Fq2 {
+        c0: bn254_fp_mul(a.c0, inv_norm),
+        c1: bn254_fp_neg(bn254_fp_mul(a.c1, inv_norm)),
+    }
+}
+
+// =============================================================================
+// Sextic Extension Field F_{p^6} = F_{p^2}[v] / (v^3 - (9 + u))
+// =============================================================================
+
+@derive(Eq)
+priv struct Bn254Fq6 {
+    c0: Bn254Fq2
+    c1: Bn254Fq2
+    c2: Bn254Fq2
+}
+
+const BN254_FQ6_ZERO: Bn254Fq6 = Bn254Fq6 {
+    c0: BN254_FQ2_ZERO,
+    c1: BN254_FQ2_ZERO,
+    c2: BN254_FQ2_ZERO,
+}
+
+const BN254_FQ6_ONE: Bn254Fq6 = Bn254Fq6 {
+    c0: BN254_FQ2_ONE,
+    c1: BN254_FQ2_ZERO,
+    c2: BN254_FQ2_ZERO,
+}
+
+@inline
+priv fn bn254_fq6_add(a: Bn254Fq6, b: Bn254Fq6) -> Bn254Fq6 {
+    Bn254Fq6 {
+        c0: bn254_fq2_add(a.c0, b.c0),
+        c1: bn254_fq2_add(a.c1, b.c1),
+        c2: bn254_fq2_add(a.c2, b.c2),
+    }
+}
+
+@inline
+priv fn bn254_fq6_double(a: Bn254Fq6) -> Bn254Fq6 {
+    Bn254Fq6 {
+        c0: bn254_fq2_double(a.c0),
+        c1: bn254_fq2_double(a.c1),
+        c2: bn254_fq2_double(a.c2),
+    }
+}
+
+@inline
+priv fn bn254_fq6_sub(a: Bn254Fq6, b: Bn254Fq6) -> Bn254Fq6 {
+    Bn254Fq6 {
+        c0: bn254_fq2_sub(a.c0, b.c0),
+        c1: bn254_fq2_sub(a.c1, b.c1),
+        c2: bn254_fq2_sub(a.c2, b.c2),
+    }
+}
+
+@inline
+priv fn bn254_fq6_neg(a: Bn254Fq6) -> Bn254Fq6 {
+    Bn254Fq6 {
+        c0: bn254_fq2_neg(a.c0),
+        c1: bn254_fq2_neg(a.c1),
+        c2: bn254_fq2_neg(a.c2),
+    }
+}
+
+@inline
+priv fn bn254_fq6_mul_v(a: Bn254Fq6) -> Bn254Fq6 {
+    Bn254Fq6 { c0: bn254_fq2_mul_xi(a.c2), c1: a.c0, c2: a.c1 }
+}
+
+/// Karatsuba `F_{p^6}` multiplication (6 `F_{p^2}` muls).
+priv fn bn254_fq6_mul(a: Bn254Fq6, b: Bn254Fq6) -> Bn254Fq6 {
+    let v0: Bn254Fq2 = bn254_fq2_mul(a.c0, b.c0)
+    let v1: Bn254Fq2 = bn254_fq2_mul(a.c1, b.c1)
+    let v2: Bn254Fq2 = bn254_fq2_mul(a.c2, b.c2)
+
+    let t0: Bn254Fq2 = bn254_fq2_mul(bn254_fq2_add(a.c1, a.c2), bn254_fq2_add(b.c1, b.c2))
+    let c0: Bn254Fq2 = bn254_fq2_add(v0, bn254_fq2_mul_xi(bn254_fq2_sub(bn254_fq2_sub(t0, v1), v2)))
+
+    let t1: Bn254Fq2 = bn254_fq2_mul(bn254_fq2_add(a.c0, a.c1), bn254_fq2_add(b.c0, b.c1))
+    let c1: Bn254Fq2 = bn254_fq2_add(bn254_fq2_sub(bn254_fq2_sub(t1, v0), v1), bn254_fq2_mul_xi(v2))
+
+    let t2: Bn254Fq2 = bn254_fq2_mul(bn254_fq2_add(a.c0, a.c2), bn254_fq2_add(b.c0, b.c2))
+    let c2: Bn254Fq2 = bn254_fq2_add(bn254_fq2_sub(bn254_fq2_sub(t2, v0), v2), v1)
+
+    Bn254Fq6 { c0, c1, c2 }
+}
+
+/// Sparse multiplication `a * (b0 + b1 * v)` in `F_{p^6}` (5 `F_{p^2}` muls).
+@inline
+priv fn bn254_fq6_mul_01(a: Bn254Fq6, b0: Bn254Fq2, b1: Bn254Fq2) -> Bn254Fq6 {
+    let t0: Bn254Fq2 = bn254_fq2_mul(a.c0, b0)
+    let t1: Bn254Fq2 = bn254_fq2_mul(a.c1, b1)
+    let c0: Bn254Fq2 = bn254_fq2_add(t0, bn254_fq2_mul_xi(bn254_fq2_mul(a.c2, b1)))
+    let c1: Bn254Fq2 = bn254_fq2_sub(
+        bn254_fq2_sub(bn254_fq2_mul(bn254_fq2_add(a.c0, a.c1), bn254_fq2_add(b0, b1)), t0),
+        t1,
+    )
+    let c2: Bn254Fq2 = bn254_fq2_add(bn254_fq2_mul(a.c2, b0), t1)
+    Bn254Fq6 { c0, c1, c2 }
+}
+
+priv fn bn254_fq6_inv(a: Bn254Fq6) -> Bn254Fq6 {
+    let ca: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_sqr(a.c0), bn254_fq2_mul_xi(bn254_fq2_mul(a.c1, a.c2)))
+    let cb: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_mul_xi(bn254_fq2_sqr(a.c2)), bn254_fq2_mul(a.c0, a.c1))
+    let cc: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_sqr(a.c1), bn254_fq2_mul(a.c0, a.c2))
+    let denom: Bn254Fq2 = bn254_fq2_add(
+        bn254_fq2_mul(a.c0, ca),
+        bn254_fq2_mul_xi(bn254_fq2_add(bn254_fq2_mul(a.c2, cb), bn254_fq2_mul(a.c1, cc))),
+    )
+    let f: Bn254Fq2 = bn254_fq2_inv(denom)
+    Bn254Fq6 {
+        c0: bn254_fq2_mul(ca, f),
+        c1: bn254_fq2_mul(cb, f),
+        c2: bn254_fq2_mul(cc, f),
+    }
+}
+
+// =============================================================================
+// Degree-12 Extension Field F_{p^{12}} = F_{p^6}[w] / (w^2 - v)
+// =============================================================================
+
+@derive(Eq)
+priv struct Bn254Fq12 {
+    c0: Bn254Fq6
+    c1: Bn254Fq6
+}
+
+const BN254_FQ12_ONE: Bn254Fq12 = Bn254Fq12 { c0: BN254_FQ6_ONE, c1: BN254_FQ6_ZERO }
+
+// Precomputed Frobenius constants `xi^(k * (p^j - 1) / 6)` in Montgomery form.
+// Note `FROB1_2 == c_x` and `FROB1_3 == c_y` for the G2 untwist-Frobenius-twist map `psi`,
+// `FROB2_2 == c_x2` for `psi^2`, and `FROB2_3 == -1`.
+const BN254_FROB1_1: Bn254Fq2 = Bn254Fq2 {
+    c0: Bn254Fp { w0: 0xaf9b_a696_3314_4907u64, w1: 0xca6b_1d73_87af_b78au64, w2: 0x11bd_ed5e_f08a_2087u64, w3: 0x02f3_4d75_1a1f_3a7cu64 },
+    c1: Bn254Fp { w0: 0xa222_ae23_4c49_2d72u64, w1: 0xd00f_02a4_565d_e15bu64, w2: 0xdc2f_f3a2_53df_c926u64, w3: 0x10a7_5716_b389_9551u64 },
+}
+const BN254_FROB1_2: Bn254Fq2 = Bn254Fq2 {
+    c0: Bn254Fp { w0: 0xb577_3b10_4563_ab30u64, w1: 0x347f_91c8_a9aa_6454u64, w2: 0x7a00_7127_242e_0991u64, w3: 0x1956_bcd8_1182_14ecu64 },
+    c1: Bn254Fp { w0: 0x6e84_9f1e_a0aa_4757u64, w1: 0xaa1c_7b6d_89f8_9141u64, w2: 0xb6e7_13cd_fae0_ca3au64, w3: 0x2669_4fbb_4e82_ebc3u64 },
+}
+const BN254_FROB1_3: Bn254Fq2 = Bn254Fq2 {
+    c0: Bn254Fp { w0: 0xe4bb_dd0c_2936_b629u64, w1: 0xbb30_f162_e133_bacbu64, w2: 0x31a9_d1b6_f964_5366u64, w3: 0x2535_70be_a500_f8ddu64 },
+    c1: Bn254Fp { w0: 0xa1d7_7ce4_5ffe_77c7u64, w1: 0x07af_fd11_7826_d1dbu64, w2: 0x6d16_bd27_bb7e_dc6bu64, w3: 0x2c87_2002_85de_feccu64 },
+}
+const BN254_FROB1_4: Bn254Fq2 = Bn254Fq2 {
+    c0: Bn254Fp { w0: 0x7361_d77f_843a_be92u64, w1: 0xa5bb_2bd3_2734_11fbu64, w2: 0x9c94_1f31_4b3e_2399u64, w3: 0x15df_9cdd_bb9f_d3ecu64 },
+    c1: Bn254Fp { w0: 0x5ddd_fd15_4bd8_c949u64, w1: 0x62cb_29a5_a444_5b60u64, w2: 0x37bc_870a_0c7d_d2b9u64, w3: 0x2483_0a9d_3171_f0fdu64 },
+}
+const BN254_FROB1_5: Bn254Fq2 = Bn254Fq2 {
+    c0: Bn254Fp { w0: 0xc970_692f_4169_0fe7u64, w1: 0xe240_3421_2769_4b0bu64, w2: 0x32be_e66b_83c4_59e8u64, w3: 0x12aa_bced_0ab0_8841u64 },
+    c1: Bn254Fp { w0: 0x0d48_5d23_40ae_bfa9u64, w1: 0x0519_3418_ab2f_cc57u64, w2: 0xd3b0_a40b_8a49_10f5u64, w3: 0x2f21_ebb5_35d2_925au64 },
+}
+
+const BN254_FROB2_1: Bn254Fp = Bn254Fp { w0: 0xca8d_8005_00fa_1bf2u64, w1: 0xf0c5_d614_68b3_9769u64, w2: 0x0e20_1271_ad0d_4418u64, w3: 0x0429_0f65_bad8_56e6u64 }
+const BN254_FROB2_2: Bn254Fp = Bn254Fp { w0: 0x3350_c88e_13e8_0b9cu64, w1: 0x7dce_557c_db5e_56b9u64, w2: 0x6001_b4b8_b615_564au64, w3: 0x2682_e617_0202_17e0u64 }
+const BN254_FROB2_4: Bn254Fp = Bn254Fp { w0: 0x7193_0c11_d782_e155u64, w1: 0xa6bb_947c_ffbe_3323u64, w2: 0xaa30_3344_d474_1444u64, w3: 0x2c3b_3f0d_2659_4943u64 }
+const BN254_FROB2_5: Bn254Fp = Bn254Fp { w0: 0x08cf_c388_c494_f1abu64, w1: 0x19b3_1514_8d13_73d4u64, w2: 0x584e_90fd_cb6c_0213u64, w3: 0x09e1_685b_df2f_8849u64 }
+
+const BN254_FROB3_1: Bn254Fq2 = Bn254Fq2 {
+    c0: Bn254Fp { w0: 0x3653_1618_4e46_d97du64, w1: 0x0af7_129e_d4c9_6d9fu64, w2: 0x659d_a72f_ca10_09b5u64, w3: 0x0811_6d89_83a2_0d23u64 },
+    c1: Bn254Fp { w0: 0xb1df_4af7_c39c_1939u64, w1: 0x3d9f_0287_8a73_bf7fu64, w2: 0x9b22_2092_8caf_0ae0u64, w3: 0x2668_4515_eff0_54a6u64 },
+}
+const BN254_FROB3_2: Bn254Fq2 = Bn254Fq2 {
+    c0: Bn254Fp { w0: 0xc9af_22f7_16ad_6badu64, w1: 0xb311_782a_4aa6_62b2u64, w2: 0x19ee_af64_e248_c7f4u64, w3: 0x2027_3e77_e343_9f82u64 },
+    c1: Bn254Fp { w0: 0xacc0_2860_f7ce_93acu64, w1: 0x3933_d581_7ba7_6b4cu64, w2: 0x69e6_188b_446c_8467u64, w3: 0x0a46_036d_4417_cc55u64 },
+}
+const BN254_FROB3_3: Bn254Fq2 = Bn254Fq2 {
+    c0: Bn254Fp { w0: 0x5764_af0a_af46_471eu64, w1: 0xdc50_792e_873e_0fc1u64, w2: 0x86a6_73ff_881d_04f6u64, w3: 0x0b2e_ddb4_3c30_a74cu64 },
+    c1: Bn254Fp { w0: 0x9a49_0f32_787e_8580u64, w1: 0x8fd1_6d7f_f04a_f8b1u64, w2: 0x4b39_888e_c602_7bf2u64, w3: 0x03dd_2e70_5b52_a15du64 },
+}
+const BN254_FROB3_4: Bn254Fq2 = Bn254Fq2 {
+    c0: Bn254Fp { w0: 0x448a_93a5_7b67_62dfu64, w1: 0xbfd6_2df5_28fd_eadfu64, w2: 0xd858_f5d0_0e9b_d47au64, w3: 0x06b0_3d4d_3476_ec58u64 },
+    c1: Bn254Fp { w0: 0x2b19_daf4_bcc9_36d1u64, w1: 0xa1a5_4e7a_56f4_299fu64, w2: 0xb533_eee0_5ade_aef1u64, w3: 0x170c_812b_84dd_a0b2u64 },
+}
+const BN254_FROB3_5: Bn254Fq2 = Bn254Fq2 {
+    c0: Bn254Fp { w0: 0xe0bc_4b22_75cf_559fu64, w1: 0xc238_b945_c154_e60fu64, w2: 0x8039_82a5_929a_7d5eu64, w3: 0x15ce_052d_f7e4_a37eu64 },
+    c1: Bn254Fp { w0: 0x2d28_efbd_bf37_99a7u64, w1: 0x9b09_7e3c_1ad6_0773u64, w2: 0x982d_4113_af4a_535bu64, w3: 0x24e1_8991_e305_6063u64 },
+}
+
+priv fn bn254_fq12_mul(a: Bn254Fq12, b: Bn254Fq12) -> Bn254Fq12 {
+    let v0: Bn254Fq6 = bn254_fq6_mul(a.c0, b.c0)
+    let v1: Bn254Fq6 = bn254_fq6_mul(a.c1, b.c1)
+    let c0: Bn254Fq6 = bn254_fq6_add(v0, bn254_fq6_mul_v(v1))
+    let c1: Bn254Fq6 = bn254_fq6_sub(
+        bn254_fq6_sub(bn254_fq6_mul(bn254_fq6_add(a.c0, a.c1), bn254_fq6_add(b.c0, b.c1)), v0),
+        v1,
+    )
+    Bn254Fq12 { c0, c1 }
+}
+
+/// Complex squaring in `F_{p^{12}}` (2 `F_{p^6}` muls).
+priv fn bn254_fq12_sqr(a: Bn254Fq12) -> Bn254Fq12 {
+    let ab: Bn254Fq6 = bn254_fq6_mul(a.c0, a.c1)
+    let c0: Bn254Fq6 = bn254_fq6_sub(
+        bn254_fq6_sub(
+            bn254_fq6_mul(bn254_fq6_add(a.c0, a.c1), bn254_fq6_add(a.c0, bn254_fq6_mul_v(a.c1))),
+            ab,
+        ),
+        bn254_fq6_mul_v(ab),
+    )
+    Bn254Fq12 { c0, c1: bn254_fq6_double(ab) }
+}
+
+@inline
+priv fn bn254_fp4_sqr(a: Bn254Fq2, b: Bn254Fq2) -> (Bn254Fq2, Bn254Fq2) {
+    let t0: Bn254Fq2 = bn254_fq2_sqr(a)
+    let t1: Bn254Fq2 = bn254_fq2_sqr(b)
+    let r0: Bn254Fq2 = bn254_fq2_add(t0, bn254_fq2_mul_xi(t1))
+    let r1: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_sub(bn254_fq2_sqr(bn254_fq2_add(a, b)), t0), t1)
+    (r0, r1)
+}
+
+/// Granger-Scott cyclotomic squaring (9 `F_{p^2}` squarings = 18 `F_p` muls vs 36 for general sqr).
+priv fn bn254_fq12_cyclotomic_sqr(f: Bn254Fq12) -> Bn254Fq12 {
+    let (t0, t1) = bn254_fp4_sqr(f.c0.c0, f.c1.c1)
+    let (t2, t3) = bn254_fp4_sqr(f.c1.c0, f.c0.c2)
+    let (t4, t5) = bn254_fp4_sqr(f.c0.c1, f.c1.c2)
+
+    let z0: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_add(t0, bn254_fq2_double(t0)), bn254_fq2_double(f.c0.c0))
+    let z1: Bn254Fq2 = bn254_fq2_add(bn254_fq2_add(t1, bn254_fq2_double(t1)), bn254_fq2_double(f.c1.c1))
+    let z2: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_add(t2, bn254_fq2_double(t2)), bn254_fq2_double(f.c0.c1))
+    let z3: Bn254Fq2 = bn254_fq2_add(bn254_fq2_add(t3, bn254_fq2_double(t3)), bn254_fq2_double(f.c1.c2))
+    let z4: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_add(t4, bn254_fq2_double(t4)), bn254_fq2_double(f.c0.c2))
+    let t5_xi: Bn254Fq2 = bn254_fq2_mul_xi(t5)
+    let z5: Bn254Fq2 = bn254_fq2_add(bn254_fq2_add(t5_xi, bn254_fq2_double(t5_xi)), bn254_fq2_double(f.c1.c0))
+
+    Bn254Fq12 {
+        c0: Bn254Fq6 { c0: z0, c1: z2, c2: z4 },
+        c1: Bn254Fq6 { c0: z5, c1: z1, c2: z3 },
+    }
+}
+
+@inline
+priv fn bn254_fq12_conj(a: Bn254Fq12) -> Bn254Fq12 {
+    Bn254Fq12 {
+        c0: Bn254Fq6 { c0: a.c0.c0, c1: a.c0.c1, c2: a.c0.c2 },
+        c1: bn254_fq6_neg(a.c1),
+    }
+}
+
+priv fn bn254_fq12_inv(a: Bn254Fq12) -> Bn254Fq12 {
+    let t0: Bn254Fq6 = bn254_fq6_mul(a.c0, a.c0)
+    let t1: Bn254Fq6 = bn254_fq6_mul(a.c1, a.c1)
+    let inv_norm: Bn254Fq6 = bn254_fq6_inv(bn254_fq6_sub(t0, bn254_fq6_mul_v(t1)))
+    Bn254Fq12 {
+        c0: bn254_fq6_mul(a.c0, inv_norm),
+        c1: bn254_fq6_neg(bn254_fq6_mul(a.c1, inv_norm)),
+    }
+}
+
+/// Sparse multiplication `f * (d0 + (d3 + d4 * v) * w)` (13 `F_{p^2}` muls vs 18).
+priv fn bn254_fq12_mul_034(f: Bn254Fq12, d0: Bn254Fq2, d3: Bn254Fq2, d4: Bn254Fq2) -> Bn254Fq12 {
+    let a0: Bn254Fq6 = Bn254Fq6 {
+        c0: bn254_fq2_mul(f.c0.c0, d0),
+        c1: bn254_fq2_mul(f.c0.c1, d0),
+        c2: bn254_fq2_mul(f.c0.c2, d0),
+    }
+    let a1: Bn254Fq6 = bn254_fq6_mul_01(f.c1, d3, d4)
+    let t: Bn254Fq6 = bn254_fq6_mul_01(bn254_fq6_add(f.c0, f.c1), bn254_fq2_add(d0, d3), d4)
+    Bn254Fq12 {
+        c0: bn254_fq6_add(a0, bn254_fq6_mul_v(a1)),
+        c1: bn254_fq6_sub(bn254_fq6_sub(t, a0), a1),
+    }
+}
+
+priv fn bn254_fq12_frob1(a: Bn254Fq12) -> Bn254Fq12 {
+    Bn254Fq12 {
+        c0: Bn254Fq6 {
+            c0: bn254_fq2_conj(a.c0.c0),
+            c1: bn254_fq2_mul(bn254_fq2_conj(a.c0.c1), BN254_FROB1_2),
+            c2: bn254_fq2_mul(bn254_fq2_conj(a.c0.c2), BN254_FROB1_4),
+        },
+        c1: Bn254Fq6 {
+            c0: bn254_fq2_mul(bn254_fq2_conj(a.c1.c0), BN254_FROB1_1),
+            c1: bn254_fq2_mul(bn254_fq2_conj(a.c1.c1), BN254_FROB1_3),
+            c2: bn254_fq2_mul(bn254_fq2_conj(a.c1.c2), BN254_FROB1_5),
+        },
+    }
+}
+
+priv fn bn254_fq12_frob2(a: Bn254Fq12) -> Bn254Fq12 {
+    Bn254Fq12 {
+        c0: Bn254Fq6 {
+            c0: a.c0.c0,
+            c1: bn254_fq2_mul_fp(a.c0.c1, BN254_FROB2_2),
+            c2: bn254_fq2_mul_fp(a.c0.c2, BN254_FROB2_4),
+        },
+        c1: Bn254Fq6 {
+            c0: bn254_fq2_mul_fp(a.c1.c0, BN254_FROB2_1),
+            c1: bn254_fq2_neg(a.c1.c1),
+            c2: bn254_fq2_mul_fp(a.c1.c2, BN254_FROB2_5),
+        },
+    }
+}
+
+priv fn bn254_fq12_frob3(a: Bn254Fq12) -> Bn254Fq12 {
+    Bn254Fq12 {
+        c0: Bn254Fq6 {
+            c0: bn254_fq2_conj(a.c0.c0),
+            c1: bn254_fq2_mul(bn254_fq2_conj(a.c0.c1), BN254_FROB3_2),
+            c2: bn254_fq2_mul(bn254_fq2_conj(a.c0.c2), BN254_FROB3_4),
+        },
+        c1: Bn254Fq6 {
+            c0: bn254_fq2_mul(bn254_fq2_conj(a.c1.c0), BN254_FROB3_1),
+            c1: bn254_fq2_mul(bn254_fq2_conj(a.c1.c1), BN254_FROB3_3),
+            c2: bn254_fq2_mul(bn254_fq2_conj(a.c1.c2), BN254_FROB3_5),
+        },
+    }
+}
+
+/// 2-NAF of BN254 parameter `x = 4965661367192848881` (LSB first; `0 -> 0`, `1 -> +1`, `2 -> -1`).
+const BN254_X_NAF: [u8; 63] = [
+    1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8,
+    0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 1u8,
+    0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 1u8, 0u8,
+    0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 2u8, 0u8,
+    2u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 2u8,
+    0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 0u8, 0u8,
+    1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8,
+]
+
+/// Cyclotomic exponentiation `f^x` using 2-NAF of `x` (24 muls, 62 Granger-Scott squarings).
+priv fn bn254_fq12_exp_x(f: Bn254Fq12) -> Bn254Fq12 {
+    let f_inv: Bn254Fq12 = bn254_fq12_conj(f)
+    let res: Bn254Fq12 = f
+    let i: u64 = 62
+    while i > 0 {
+        i -= 1
+        res = bn254_fq12_cyclotomic_sqr(res)
+        let d: u8 = BN254_X_NAF[i]
+        if d == 1u8 {
+            res = bn254_fq12_mul(res, f)
+        } else if d == 2u8 {
+            res = bn254_fq12_mul(res, f_inv)
+        }
+    }
+    res
+}
+
+/// Exact BN254 Final Exponentiation `f^((p^12 - 1) / r)` (easy part + Devegili-Scott-Dahab hard part).
+priv fn bn254_final_exp(f: Bn254Fq12) -> Bn254Fq12 {
+    // Easy part: `m = f^((p^6 - 1)(p^2 + 1))`
+    let f1: Bn254Fq12 = bn254_fq12_mul(bn254_fq12_conj(f), bn254_fq12_inv(f))
+    let m: Bn254Fq12 = bn254_fq12_mul(bn254_fq12_frob2(f1), f1)
+
+    // Hard part: `m^((p^4 - p^2 + 1) / r)`
+    let ft1: Bn254Fq12 = bn254_fq12_exp_x(m)
+    let ft2: Bn254Fq12 = bn254_fq12_exp_x(ft1)
+    let ft3: Bn254Fq12 = bn254_fq12_exp_x(ft2)
+
+    let fp1: Bn254Fq12 = bn254_fq12_frob1(m)
+    let fp2: Bn254Fq12 = bn254_fq12_frob2(m)
+    let fp3: Bn254Fq12 = bn254_fq12_frob3(m)
+
+    let y0: Bn254Fq12 = bn254_fq12_mul(bn254_fq12_mul(fp1, fp2), fp3)
+    let y1: Bn254Fq12 = bn254_fq12_conj(m)
+    let y2: Bn254Fq12 = bn254_fq12_frob2(ft2)
+    let y3: Bn254Fq12 = bn254_fq12_conj(bn254_fq12_frob1(ft1))
+    let y4: Bn254Fq12 = bn254_fq12_conj(bn254_fq12_mul(ft1, bn254_fq12_frob1(ft2)))
+    let y5: Bn254Fq12 = bn254_fq12_conj(ft2)
+    let y6: Bn254Fq12 = bn254_fq12_conj(bn254_fq12_mul(ft3, bn254_fq12_frob1(ft3)))
+
+    let t0: Bn254Fq12 = bn254_fq12_mul(bn254_fq12_mul(bn254_fq12_cyclotomic_sqr(y6), y4), y5)
+    let t1: Bn254Fq12 = bn254_fq12_mul(bn254_fq12_mul(t0, y3), y5)
+    let t0: Bn254Fq12 = bn254_fq12_mul(t0, y2)
+    let t1: Bn254Fq12 = bn254_fq12_mul(bn254_fq12_cyclotomic_sqr(t1), t0)
+    let t1: Bn254Fq12 = bn254_fq12_cyclotomic_sqr(t1)
+    let t0: Bn254Fq12 = bn254_fq12_mul(t1, y1)
+    let t1: Bn254Fq12 = bn254_fq12_mul(t1, y0)
+    bn254_fq12_mul(bn254_fq12_cyclotomic_sqr(t0), t1)
+}
+
+// =============================================================================
+// G1 Curve E(F_p): y^2 = x^3 + 3
+// =============================================================================
+
+@derive(Eq)
+priv struct Bn254G1Affine {
+    x: Bn254Fp
+    y: Bn254Fp
+    inf: bool
+}
+
+const BN254_G1_INF: Bn254G1Affine = Bn254G1Affine {
+    x: BN254_FP_ZERO,
+    y: BN254_FP_ZERO,
+    inf: true,
+}
+
+@derive(Eq)
+priv struct Bn254G1Jac {
+    x: Bn254Fp
+    y: Bn254Fp
+    z: Bn254Fp
+    inf: bool
+}
+
+const BN254_G1_JAC_INF: Bn254G1Jac = Bn254G1Jac {
+    x: BN254_FP_ZERO,
+    y: BN254_FP_ONE,
+    z: BN254_FP_ZERO,
+    inf: true,
+}
+
+/// Decodes and validates a 64-byte big-endian G1 point (`x || y`) from `b[off..off+64]`.
+priv fn bn254_decode_g1(b: [u8], off: u64) -> Option<Bn254G1Affine> {
+    let x: Bn254Fp = bn254_fp_from_be_checked(b, off)?
+    let y: Bn254Fp = bn254_fp_from_be_checked(b, off + 32)?
+    if bn254_fp_is_zero(x) && bn254_fp_is_zero(y) {
+        return .Some(BN254_G1_INF)
+    }
+    let y2: Bn254Fp = bn254_fp_sqr(y)
+    let x3: Bn254Fp = bn254_fp_mul(bn254_fp_sqr(x), x)
+    let rhs: Bn254Fp = bn254_fp_add(x3, BN254_FP_THREE)
+    if y2 != rhs {
+        return .None
+    }
+    .Some(Bn254G1Affine { x, y, inf: false })
+}
+
+priv fn bn254_encode_g1(p: Bn254G1Affine) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(64, 0u8)
+    if !p.inf {
+        bn254_fp_write_be(p.x, mut out, 0)
+        bn254_fp_write_be(p.y, mut out, 32)
+    }
+    out
+}
+
+/// Complete affine G1 addition (single `fp_inv` fast path for `ecAdd`).
+priv fn bn254_g1_add_affine(p: Bn254G1Affine, q: Bn254G1Affine) -> Bn254G1Affine {
+    if p.inf {
+        return q
+    }
+    if q.inf {
+        return p
+    }
+    if p.x == q.x {
+        if p.y != q.y || bn254_fp_is_zero(p.y) {
+            return BN254_G1_INF
+        }
+        // Doubling: lambda = 3 * x^2 / (2 * y)
+        let x2: Bn254Fp = bn254_fp_sqr(p.x)
+        let num: Bn254Fp = bn254_fp_add(x2, bn254_fp_double(x2))
+        let den: Bn254Fp = bn254_fp_double(p.y)
+        let lam: Bn254Fp = bn254_fp_mul(num, bn254_fp_inv(den))
+        let x3: Bn254Fp = bn254_fp_sub(bn254_fp_sqr(lam), bn254_fp_double(p.x))
+        let y3: Bn254Fp = bn254_fp_sub(bn254_fp_mul(lam, bn254_fp_sub(p.x, x3)), p.y)
+        return Bn254G1Affine { x: x3, y: y3, inf: false }
+    }
+    let lam: Bn254Fp = bn254_fp_mul(bn254_fp_sub(q.y, p.y), bn254_fp_inv(bn254_fp_sub(q.x, p.x)))
+    let x3: Bn254Fp = bn254_fp_sub(bn254_fp_sub(bn254_fp_sqr(lam), p.x), q.x)
+    let y3: Bn254Fp = bn254_fp_sub(bn254_fp_mul(lam, bn254_fp_sub(p.x, x3)), p.y)
+    Bn254G1Affine { x: x3, y: y3, inf: false }
+}
+
+/// Jacobian doubling for `y^2 = x^3 + 3` (`a = 0`).
+priv fn bn254_g1_jac_double(p: Bn254G1Jac) -> Bn254G1Jac {
+    if p.inf || bn254_fp_is_zero(p.y) || bn254_fp_is_zero(p.z) {
+        return BN254_G1_JAC_INF
+    }
+    let a: Bn254Fp = bn254_fp_sqr(p.x)
+    let b: Bn254Fp = bn254_fp_sqr(p.y)
+    let c: Bn254Fp = bn254_fp_sqr(b)
+    let xb: Bn254Fp = bn254_fp_sub(bn254_fp_sub(bn254_fp_sqr(bn254_fp_add(p.x, b)), a), c)
+    let d: Bn254Fp = bn254_fp_double(xb) // 4 * X * Y^2
+    let e: Bn254Fp = bn254_fp_add(a, bn254_fp_double(a)) // 3 * X^2
+    let x3: Bn254Fp = bn254_fp_sub(bn254_fp_sqr(e), bn254_fp_double(d))
+    let c8: Bn254Fp = bn254_fp_double(bn254_fp_double(bn254_fp_double(c)))
+    let y3: Bn254Fp = bn254_fp_sub(bn254_fp_mul(e, bn254_fp_sub(d, x3)), c8)
+    let z3: Bn254Fp = bn254_fp_double(bn254_fp_mul(p.y, p.z))
+    Bn254G1Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+/// Complete Jacobian G1 addition.
+priv fn bn254_g1_jac_add(p: Bn254G1Jac, q: Bn254G1Jac) -> Bn254G1Jac {
+    if p.inf || bn254_fp_is_zero(p.z) {
+        return q
+    }
+    if q.inf || bn254_fp_is_zero(q.z) {
+        return p
+    }
+    let z1z1: Bn254Fp = bn254_fp_sqr(p.z)
+    let z2z2: Bn254Fp = bn254_fp_sqr(q.z)
+    let u1: Bn254Fp = bn254_fp_mul(p.x, z2z2)
+    let u2: Bn254Fp = bn254_fp_mul(q.x, z1z1)
+    let s1: Bn254Fp = bn254_fp_mul(p.y, bn254_fp_mul(q.z, z2z2))
+    let s2: Bn254Fp = bn254_fp_mul(q.y, bn254_fp_mul(p.z, z1z1))
+    if u1 == u2 {
+        if s1 == s2 {
+            return bn254_g1_jac_double(p)
+        }
+        return BN254_G1_JAC_INF
+    }
+    let h: Bn254Fp = bn254_fp_sub(u2, u1)
+    let r: Bn254Fp = bn254_fp_sub(s2, s1)
+    let h2: Bn254Fp = bn254_fp_sqr(h)
+    let h3: Bn254Fp = bn254_fp_mul(h, h2)
+    let u1h2: Bn254Fp = bn254_fp_mul(u1, h2)
+    let x3: Bn254Fp = bn254_fp_sub(bn254_fp_sub(bn254_fp_sqr(r), h3), bn254_fp_double(u1h2))
+    let y3: Bn254Fp = bn254_fp_sub(bn254_fp_mul(r, bn254_fp_sub(u1h2, x3)), bn254_fp_mul(s1, h3))
+    let z3: Bn254Fp = bn254_fp_mul(h, bn254_fp_mul(p.z, q.z))
+    Bn254G1Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn bn254_g1_jac_to_affine(p: Bn254G1Jac) -> Bn254G1Affine {
+    if p.inf || bn254_fp_is_zero(p.z) {
+        return BN254_G1_INF
+    }
+    let z_inv: Bn254Fp = bn254_fp_inv(p.z)
+    let z_inv2: Bn254Fp = bn254_fp_sqr(z_inv)
+    let z_inv3: Bn254Fp = bn254_fp_mul(z_inv2, z_inv)
+    Bn254G1Affine {
+        x: bn254_fp_mul(p.x, z_inv2),
+        y: bn254_fp_mul(p.y, z_inv3),
+        inf: false,
+    }
+}
+
+/// 4-bit windowed G1 scalar multiplication accepting any 256-bit scalar (EIP-196).
+priv fn bn254_g1_scalar_mul(p: Bn254G1Affine, s3: u64, s2: u64, s1: u64, s0: u64) -> Bn254G1Affine {
+    if p.inf || (s0 | s1 | s2 | s3) == 0 {
+        return BN254_G1_INF
+    }
+    let base: Bn254G1Jac = Bn254G1Jac { x: p.x, y: p.y, z: BN254_FP_ONE, inf: false }
+    let tbl: Vec<Bn254G1Jac> = Vec.with_capacity<Bn254G1Jac>(16)
+    tbl.push(Bn254G1Jac { x: BN254_FP_ZERO, y: BN254_FP_ONE, z: BN254_FP_ZERO, inf: true })
+    tbl.push(Bn254G1Jac { x: p.x, y: p.y, z: BN254_FP_ONE, inf: false })
+    for i in 2..16 {
+        tbl.push(bn254_g1_jac_add(tbl[i - 1], base))
+    }
+
+    let acc: Bn254G1Jac = BN254_G1_JAC_INF
+    let limbs: [u64; 4] = [s0, s1, s2, s3]
+    let li: u64 = 4
+    while li > 0 {
+        li -= 1
+        let w: u64 = limbs[li]
+        let ni: u64 = 16
+        while ni > 0 {
+            ni -= 1
+            let nib: u64 = (w >> (ni * 4)) & 0xFu64
+            if !acc.inf {
+                acc = bn254_g1_jac_double(acc)
+                acc = bn254_g1_jac_double(acc)
+                acc = bn254_g1_jac_double(acc)
+                acc = bn254_g1_jac_double(acc)
+            }
+            if nib != 0 {
+                acc = bn254_g1_jac_add(acc, tbl[nib])
+            }
+        }
+    }
+    bn254_g1_jac_to_affine(acc)
+}
+
+// =============================================================================
+// G2 Twisted Curve E'(F_{p^2}): y^2 = x^3 + 3 / (9 + u) + Fast Subgroup Check
+// =============================================================================
+
+@derive(Eq)
+priv struct Bn254G2Affine {
+    x: Bn254Fq2
+    y: Bn254Fq2
+    inf: bool
+}
+
+const BN254_G2_INF: Bn254G2Affine = Bn254G2Affine {
+    x: BN254_FQ2_ZERO,
+    y: BN254_FQ2_ZERO,
+    inf: true,
+}
+
+@derive(Eq)
+priv struct Bn254G2Jac {
+    x: Bn254Fq2
+    y: Bn254Fq2
+    z: Bn254Fq2
+    inf: bool
+}
+
+const BN254_G2_JAC_INF: Bn254G2Jac = Bn254G2Jac {
+    x: BN254_FQ2_ZERO,
+    y: BN254_FQ2_ONE,
+    z: BN254_FQ2_ZERO,
+    inf: true,
+}
+
+priv fn bn254_g2_jac_double(p: Bn254G2Jac) -> Bn254G2Jac {
+    if p.inf || bn254_fq2_is_zero(p.y) || bn254_fq2_is_zero(p.z) {
+        return BN254_G2_JAC_INF
+    }
+    let a: Bn254Fq2 = bn254_fq2_sqr(p.x)
+    let b: Bn254Fq2 = bn254_fq2_sqr(p.y)
+    let c: Bn254Fq2 = bn254_fq2_sqr(b)
+    let xb: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_sub(bn254_fq2_sqr(bn254_fq2_add(p.x, b)), a), c)
+    let d: Bn254Fq2 = bn254_fq2_double(xb)
+    let e: Bn254Fq2 = bn254_fq2_add(a, bn254_fq2_double(a))
+    let x3: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_sqr(e), bn254_fq2_double(d))
+    let c8: Bn254Fq2 = bn254_fq2_double(bn254_fq2_double(bn254_fq2_double(c)))
+    let y3: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_mul(e, bn254_fq2_sub(d, x3)), c8)
+    let z3: Bn254Fq2 = bn254_fq2_double(bn254_fq2_mul(p.y, p.z))
+    Bn254G2Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn bn254_g2_jac_add(p: Bn254G2Jac, q: Bn254G2Jac) -> Bn254G2Jac {
+    if p.inf || bn254_fq2_is_zero(p.z) {
+        return q
+    }
+    if q.inf || bn254_fq2_is_zero(q.z) {
+        return p
+    }
+    let z1z1: Bn254Fq2 = bn254_fq2_sqr(p.z)
+    let z2z2: Bn254Fq2 = bn254_fq2_sqr(q.z)
+    let u1: Bn254Fq2 = bn254_fq2_mul(p.x, z2z2)
+    let u2: Bn254Fq2 = bn254_fq2_mul(q.x, z1z1)
+    let s1: Bn254Fq2 = bn254_fq2_mul(p.y, bn254_fq2_mul(q.z, z2z2))
+    let s2: Bn254Fq2 = bn254_fq2_mul(q.y, bn254_fq2_mul(p.z, z1z1))
+    if u1 == u2 {
+        if s1 == s2 {
+            return bn254_g2_jac_double(p)
+        }
+        return BN254_G2_JAC_INF
+    }
+    let h: Bn254Fq2 = bn254_fq2_sub(u2, u1)
+    let r: Bn254Fq2 = bn254_fq2_sub(s2, s1)
+    let h2: Bn254Fq2 = bn254_fq2_sqr(h)
+    let h3: Bn254Fq2 = bn254_fq2_mul(h, h2)
+    let u1h2: Bn254Fq2 = bn254_fq2_mul(u1, h2)
+    let x3: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_sub(bn254_fq2_sqr(r), h3), bn254_fq2_double(u1h2))
+    let y3: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_mul(r, bn254_fq2_sub(u1h2, x3)), bn254_fq2_mul(s1, h3))
+    let z3: Bn254Fq2 = bn254_fq2_mul(h, bn254_fq2_mul(p.z, q.z))
+    Bn254G2Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn bn254_g2_jac_eq(p: Bn254G2Jac, q: Bn254G2Jac) -> bool {
+    let p_inf: bool = p.inf || bn254_fq2_is_zero(p.z)
+    let q_inf: bool = q.inf || bn254_fq2_is_zero(q.z)
+    if p_inf && q_inf {
+        return true
+    }
+    if p_inf || q_inf {
+        return false
+    }
+    let z1z1: Bn254Fq2 = bn254_fq2_sqr(p.z)
+    let z2z2: Bn254Fq2 = bn254_fq2_sqr(q.z)
+    let u1: Bn254Fq2 = bn254_fq2_mul(p.x, z2z2)
+    let u2: Bn254Fq2 = bn254_fq2_mul(q.x, z1z1)
+    if u1 != u2 {
+        return false
+    }
+    let s1: Bn254Fq2 = bn254_fq2_mul(p.y, bn254_fq2_mul(q.z, z2z2))
+    let s2: Bn254Fq2 = bn254_fq2_mul(q.y, bn254_fq2_mul(p.z, z1z1))
+    s1 == s2
+}
+
+/// Untwist-Frobenius-twist endomorphism `psi(X, Y, Z) = (conj(X) * c_x, conj(Y) * c_y, conj(Z))`.
+@inline
+priv fn bn254_g2_jac_psi(p: Bn254G2Jac) -> Bn254G2Jac {
+    if p.inf {
+        return BN254_G2_JAC_INF
+    }
+    Bn254G2Jac {
+        x: bn254_fq2_mul(bn254_fq2_conj(p.x), BN254_FROB1_2),
+        y: bn254_fq2_mul(bn254_fq2_conj(p.y), BN254_FROB1_3),
+        z: bn254_fq2_conj(p.z),
+        inf: false,
+    }
+}
+
+/// Computes `[x]Q` in Jacobian coordinates using 2-NAF of `x = 4965661367192848881`.
+priv fn bn254_g2_jac_mul_x(q: Bn254G2Affine) -> Bn254G2Jac {
+    let q_pos: Bn254G2Jac = Bn254G2Jac { x: q.x, y: q.y, z: BN254_FQ2_ONE, inf: false }
+    let q_neg: Bn254G2Jac = Bn254G2Jac { x: q.x, y: bn254_fq2_neg(q.y), z: BN254_FQ2_ONE, inf: false }
+    let acc: Bn254G2Jac = q_pos
+    let i: u64 = 62
+    while i > 0 {
+        i -= 1
+        acc = bn254_g2_jac_double(acc)
+        let d: u8 = BN254_X_NAF[i]
+        if d == 1u8 {
+            acc = bn254_g2_jac_add(acc, q_pos)
+        } else if d == 2u8 {
+            acc = bn254_g2_jac_add(acc, q_neg)
+        }
+    }
+    acc
+}
+
+/// Exact fast BN254 G2 prime-order subgroup test:
+/// `Q in G2  <=>  [x + 1]Q + psi([x]Q) + psi^2([x]Q) == psi^3([2x]Q)`.
+/// Proven exact because `norm(Phi)` is divisible by `r` and `gcd(norm(Phi), h_2) == 1`.
+priv fn bn254_g2_in_subgroup(q: Bn254G2Affine) -> bool {
+    let t: Bn254G2Jac = bn254_g2_jac_mul_x(q)
+    let p1: Bn254G2Jac = bn254_g2_jac_psi(t)
+    let p2: Bn254G2Jac = bn254_g2_jac_psi(p1)
+    let p3: Bn254G2Jac = bn254_g2_jac_psi(bn254_g2_jac_double(p2))
+    let q_jac: Bn254G2Jac = Bn254G2Jac { x: q.x, y: q.y, z: BN254_FQ2_ONE, inf: false }
+    let lhs: Bn254G2Jac = bn254_g2_jac_add(bn254_g2_jac_add(bn254_g2_jac_add(t, q_jac), p1), p2)
+    bn254_g2_jac_eq(lhs, p3)
+}
+
+/// Decodes and validates a 128-byte EIP-197 G2 point (`x_im || x_re || y_im || y_re`).
+/// Checks: all coords `< p`, on twist curve `y^2 = x^3 + b'`, and in prime-order `r` subgroup.
+priv fn bn254_decode_g2(b: [u8], off: u64) -> Option<Bn254G2Affine> {
+    // EIP-197 wire order: imaginary part FIRST, real part SECOND!
+    let x_c1: Bn254Fp = bn254_fp_from_be_checked(b, off)?
+    let x_c0: Bn254Fp = bn254_fp_from_be_checked(b, off + 32)?
+    let y_c1: Bn254Fp = bn254_fp_from_be_checked(b, off + 64)?
+    let y_c0: Bn254Fp = bn254_fp_from_be_checked(b, off + 96)?
+
+    let x: Bn254Fq2 = Bn254Fq2 { c0: x_c0, c1: x_c1 }
+    let y: Bn254Fq2 = Bn254Fq2 { c0: y_c0, c1: y_c1 }
+    if bn254_fq2_is_zero(x) && bn254_fq2_is_zero(y) {
+        return .Some(BN254_G2_INF)
+    }
+
+    let y2: Bn254Fq2 = bn254_fq2_sqr(y)
+    let x3: Bn254Fq2 = bn254_fq2_mul(bn254_fq2_sqr(x), x)
+    let rhs: Bn254Fq2 = bn254_fq2_add(x3, BN254_B2)
+    if y2 != rhs {
+        return .None
+    }
+
+    let q: Bn254G2Affine = Bn254G2Affine { x, y, inf: false }
+    if !bn254_g2_in_subgroup(q) {
+        return .None
+    }
+    .Some(q)
+}
+
+// =============================================================================
+// Optimal Ate Miller Loop (Homogeneous Projective Coordinates + 2-NAF of 6x + 2)
+// =============================================================================
+
+@derive(Eq)
+priv struct Bn254G2Proj {
+    x: Bn254Fq2
+    y: Bn254Fq2
+    z: Bn254Fq2
+}
+
+@derive(Eq)
+priv struct Bn254Line {
+    c0: Bn254Fq2
+    c3: Bn254Fq2
+    c4: Bn254Fq2
+}
+
+/// 2-NAF of `6x + 2 = 29793968203157093288` (LSB first; `0 -> 0`, `1 -> +1`, `2 -> -1`).
+const BN254_ATE_NAF: [u8; 66] = [
+    0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 2u8,
+    0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 0u8,
+    0u8, 2u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8,
+    0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8,
+    0u8, 1u8, 0u8, 2u8, 0u8, 0u8, 1u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 2u8,
+    0u8, 1u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8,
+    0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8,
+    0u8, 1u8,
+]
+
+/// Homogeneous projective doubling step on `E'(F_{p^2}): Y^2 Z = X^3 + b' Z^3` with line evaluation at `P`.
+priv fn bn254_double_step(t: Bn254G2Proj, p: Bn254G1Affine) -> (Bn254G2Proj, Bn254Line) {
+    let t0: Bn254Fq2 = bn254_fq2_sqr(t.y) // Y^2
+    let t1: Bn254Fq2 = bn254_fq2_sqr(t.z) // Z^2
+    let t2: Bn254Fq2 = bn254_fq2_mul(BN254_B2_3, t1) // 3 * b' * Z^2
+    let t3: Bn254Fq2 = bn254_fq2_add(t2, bn254_fq2_double(t2)) // 9 * b' * Z^2
+    let t4: Bn254Fq2 = bn254_fq2_double(bn254_fq2_mul(t.x, t.y)) // 2 * X * Y
+    let x3: Bn254Fq2 = bn254_fq2_mul(t4, bn254_fq2_sub(t0, t3))
+
+    let t5: Bn254Fq2 = bn254_fq2_add(t0, t3) // Y^2 + 9 * b' * Z^2
+    let t2_sq: Bn254Fq2 = bn254_fq2_sqr(t2)
+    let t2_sq_4: Bn254Fq2 = bn254_fq2_double(bn254_fq2_double(t2_sq))
+    let t2_sq_12: Bn254Fq2 = bn254_fq2_add(t2_sq_4, bn254_fq2_double(t2_sq_4))
+    let y3: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_sqr(t5), t2_sq_12)
+
+    let yz2: Bn254Fq2 = bn254_fq2_double(bn254_fq2_mul(t.y, t.z)) // 2 * Y * Z
+    let t0_4: Bn254Fq2 = bn254_fq2_double(bn254_fq2_double(t0)) // 4 * Y^2
+    let z3: Bn254Fq2 = bn254_fq2_mul(t0_4, yz2) // 8 * Y^3 * Z
+
+    let x_sq: Bn254Fq2 = bn254_fq2_sqr(t.x)
+    let x_sq_3: Bn254Fq2 = bn254_fq2_add(x_sq, bn254_fq2_double(x_sq))
+
+    let line: Bn254Line = Bn254Line {
+        c0: bn254_fq2_mul_fp(yz2, p.y),
+        c3: bn254_fq2_mul_fp(bn254_fq2_neg(x_sq_3), p.x),
+        c4: bn254_fq2_sub(t0, t2),
+    }
+    (Bn254G2Proj { x: x3, y: y3, z: z3 }, line)
+}
+
+/// Homogeneous projective mixed addition step `T + Q` with line evaluation at `P`.
+priv fn bn254_add_step(t: Bn254G2Proj, q: Bn254G2Affine, p: Bn254G1Affine) -> (Bn254G2Proj, Bn254Line) {
+    let theta: Bn254Fq2 = bn254_fq2_sub(t.y, bn254_fq2_mul(q.y, t.z))
+    let lam: Bn254Fq2 = bn254_fq2_sub(t.x, bn254_fq2_mul(q.x, t.z))
+    let c: Bn254Fq2 = bn254_fq2_sqr(lam)
+    let d: Bn254Fq2 = bn254_fq2_mul(c, lam)
+    let e: Bn254Fq2 = bn254_fq2_mul(t.x, c)
+    let a: Bn254Fq2 = bn254_fq2_add(
+        bn254_fq2_sub(bn254_fq2_mul(t.z, bn254_fq2_sqr(theta)), bn254_fq2_double(e)),
+        d,
+    )
+    let x3: Bn254Fq2 = bn254_fq2_mul(lam, a)
+    let y3: Bn254Fq2 = bn254_fq2_sub(bn254_fq2_mul(theta, bn254_fq2_sub(e, a)), bn254_fq2_mul(t.y, d))
+    let z3: Bn254Fq2 = bn254_fq2_mul(t.z, d)
+
+    let line: Bn254Line = Bn254Line {
+        c0: bn254_fq2_mul_fp(lam, p.y),
+        c3: bn254_fq2_mul_fp(bn254_fq2_neg(theta), p.x),
+        c4: bn254_fq2_sub(bn254_fq2_mul(theta, q.x), bn254_fq2_mul(lam, q.y)),
+    }
+    (Bn254G2Proj { x: x3, y: y3, z: z3 }, line)
+}
+
+@inline
+priv fn bn254_g2_psi_aff(q: Bn254G2Affine) -> Bn254G2Affine {
+    Bn254G2Affine {
+        x: bn254_fq2_mul(bn254_fq2_conj(q.x), BN254_FROB1_2),
+        y: bn254_fq2_mul(bn254_fq2_conj(q.y), BN254_FROB1_3),
+        inf: false,
+    }
+}
+
+@inline
+priv fn bn254_g2_neg_psi2_aff(q: Bn254G2Affine) -> Bn254G2Affine {
+    // Since `FROB2_3 == -1`, `-psi^2(x, y) = (x * FROB2_2, -(-y)) = (x * FROB2_2, y)`.
+    Bn254G2Affine {
+        x: bn254_fq2_mul_fp(q.x, BN254_FROB2_2),
+        y: q.y,
+        inf: false,
+    }
+}
+
+/// Multi-pair BN254 optimal Ate Miller loop sharing squarings across all active pairs.
+priv fn bn254_miller_loop(ps: [Bn254G1Affine], qs: [Bn254G2Affine]) -> Bn254Fq12 {
+    let n: u64 = ps.len()
+    let ts: Vec<Bn254G2Proj> = Vec.with_capacity<Bn254G2Proj>(n)
+    let neg_qs: Vec<Bn254G2Affine> = Vec.with_capacity<Bn254G2Affine>(n)
+    for k in 0..n {
+        ts.push(Bn254G2Proj { x: qs[k].x, y: qs[k].y, z: BN254_FQ2_ONE })
+        neg_qs.push(Bn254G2Affine { x: qs[k].x, y: bn254_fq2_neg(qs[k].y), inf: false })
+    }
+
+    let f: Bn254Fq12 = BN254_FQ12_ONE
+    let i: u64 = 65
+    while i > 0 {
+        i -= 1
+        f = bn254_fq12_sqr(f)
+        let d: u8 = BN254_ATE_NAF[i]
+        for k in 0..n {
+            let (t_next, line_d) = bn254_double_step(ts[k], ps[k])
+            ts[k] = t_next
+            f = bn254_fq12_mul_034(f, line_d.c0, line_d.c3, line_d.c4)
+            if d == 1u8 {
+                let (t_add, line_a) = bn254_add_step(ts[k], qs[k], ps[k])
+                ts[k] = t_add
+                f = bn254_fq12_mul_034(f, line_a.c0, line_a.c3, line_a.c4)
+            } else if d == 2u8 {
+                let (t_sub, line_s) = bn254_add_step(ts[k], neg_qs[k], ps[k])
+                ts[k] = t_sub
+                f = bn254_fq12_mul_034(f, line_s.c0, line_s.c3, line_s.c4)
+            }
+        }
+    }
+
+    // Final BN254 Frobenius steps: `+ Q1 = psi(Q)` and `+ Q2 = -psi^2(Q)`.
+    for k in 0..n {
+        let q1: Bn254G2Affine = bn254_g2_psi_aff(qs[k])
+        let (t1, line1) = bn254_add_step(ts[k], q1, ps[k])
+        ts[k] = t1
+        f = bn254_fq12_mul_034(f, line1.c0, line1.c3, line1.c4)
+
+        let q2: Bn254G2Affine = bn254_g2_neg_psi2_aff(qs[k])
+        let (_, line2) = bn254_add_step(ts[k], q2, ps[k])
+        f = bn254_fq12_mul_034(f, line2.c0, line2.c3, line2.c4)
+    }
+
+    f
+}
+
+// =============================================================================
+// Public Precompile Entrypoints (EIP-196 & EIP-197)
+// =============================================================================
+
+/// EIP-196 `0x06` (`ecAdd`): adds two BN254 G1 points from a 128-byte right-zero-padded buffer.
+/// Returns 64-byte big-endian `(x, y)` (or 64 zero bytes for infinity), or `.None` on invalid input.
+pub fn bn254_ecadd(input: [u8]) -> Option<Vec<u8>> {
+    let buf: [u8; 128] = [0u8; 128]
+    let n: u64 = if input.len() < 128 { input.len() } else { 128 }
+    for i in 0..n {
+        buf[i] = input[i]
+    }
+    let p1: Bn254G1Affine = bn254_decode_g1(buf, 0)?
+    let p2: Bn254G1Affine = bn254_decode_g1(buf, 64)?
+    let sum: Bn254G1Affine = bn254_g1_add_affine(p1, p2)
+    .Some(bn254_encode_g1(sum))
+}
+
+/// EIP-196 `0x07` (`ecMul`): multiplies a BN254 G1 point by an arbitrary 256-bit scalar from a
+/// 96-byte right-zero-padded buffer. Returns 64-byte big-endian `(x, y)`, or `.None` on invalid point.
+pub fn bn254_ecmul(input: [u8]) -> Option<Vec<u8>> {
+    let buf: [u8; 96] = [0u8; 96]
+    let n: u64 = if input.len() < 96 { input.len() } else { 96 }
+    for i in 0..n {
+        buf[i] = input[i]
+    }
+    let p: Bn254G1Affine = bn254_decode_g1(buf, 0)?
+    let s3: u64 = bn254_load_be64(buf, 64)
+    let s2: u64 = bn254_load_be64(buf, 72)
+    let s1: u64 = bn254_load_be64(buf, 80)
+    let s0: u64 = bn254_load_be64(buf, 88)
+    let prod: Bn254G1Affine = bn254_g1_scalar_mul(p, s3, s2, s1, s0)
+    .Some(bn254_encode_g1(prod))
+}
+
+/// EIP-197 `0x08` (`ecPairing`): verifies `prod_i e(P_i, Q_i) == 1` over `k` 192-byte `(G1, G2)` pairs.
+/// Rejects `input.len() % 192 != 0`, out-of-field coordinates, off-curve points, or off-subgroup G2 points.
+/// Returns 32-byte big-endian `1` if the pairing product equals unity (including empty input), else `0`.
+pub fn bn254_ecpairing(input: [u8]) -> Option<Vec<u8>> {
+    if (input.len() % 192) != 0 {
+        return .None
+    }
+    let num_pairs: u64 = input.len() / 192
+    let ps: Vec<Bn254G1Affine> = Vec.with_capacity<Bn254G1Affine>(num_pairs)
+    let qs: Vec<Bn254G2Affine> = Vec.with_capacity<Bn254G2Affine>(num_pairs)
+
+    for idx in 0..num_pairs {
+        let off: u64 = idx * 192
+        // Always validate BOTH P and Q even if the other is at infinity (EIP-197 requirement).
+        let p: Bn254G1Affine = bn254_decode_g1(input, off)?
+        let q: Bn254G2Affine = bn254_decode_g2(input, off + 64)?
+        if !p.inf && !q.inf {
+            ps.push(p)
+            qs.push(q)
+        }
+    }
+
+    let ok: bool = if ps.len() == 0 {
+        true
+    } else {
+        let f: Bn254Fq12 = bn254_miller_loop(ps, qs)
+        let res: Bn254Fq12 = bn254_final_exp(f)
+        res == BN254_FQ12_ONE
+    }
+
+    let out: Vec<u8> = Vec.filled<u8>(32, 0u8)
+    if ok {
+        out[31] = 1u8
+    }
+    .Some(move out)
+}

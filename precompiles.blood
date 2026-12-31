@@ -1,16 +1,16 @@
 namespace blood_evm
 
-// Pure-Blood, zero-capability (`caps: []`) Ethereum precompiled contracts:
+// Pure-Blood, zero-capability (`caps: []`) Ethereum precompiled contracts (all 10 Cancun precompiles):
 // - `0x01` `ecRecover` (secp256k1 ECDSA public key recovery)
 // - `0x02` `SHA2-256`
 // - `0x03` `RIPEMD-160`
 // - `0x04` `Identity` (datacopy)
 // - `0x05` `ModExp` (EIP-2565 Cancun / EIP-198 Constantinople exact checked-U256 gas + Knuth Algorithm D big-int)
-// - `0x06` `ecAdd` (BN254 — recognized Byzantium+, fails closed)
-// - `0x07` `ecMul` (BN254 — recognized Byzantium+, fails closed)
-// - `0x08` `ecPairing` (BN254 — recognized Byzantium+, fails closed)
+// - `0x06` `ecAdd` (BN254 G1 addition, EIP-196 / EIP-1108)
+// - `0x07` `ecMul` (BN254 G1 scalar multiplication, EIP-196 / EIP-1108)
+// - `0x08` `ecPairing` (BN254 optimal Ate pairing check, EIP-197 / EIP-1108)
 // - `0x09` `BLAKE2f` (EIP-152 BLAKE2b F compression)
-// - `0x0a` `pointEvaluation` (KZG EIP-4844 — recognized Cancun, fails closed)
+// - `0x0a` `pointEvaluation` (BLS12-381 KZG EIP-4844 point evaluation)
 
 pub enum PrecompileOutcome {
     Ok { gas_used: u64, output: Vec<u8> },
@@ -63,11 +63,21 @@ pub fn execute_precompile(
     if addr.lo == 5 && spec.has_byzantium() {
         return precompile_modexp(spec, input, gas_limit)
     }
+    if addr.lo == 6 && spec.has_byzantium() {
+        return precompile_bn254_add(spec, input, gas_limit)
+    }
+    if addr.lo == 7 && spec.has_byzantium() {
+        return precompile_bn254_mul(spec, input, gas_limit)
+    }
+    if addr.lo == 8 && spec.has_byzantium() {
+        return precompile_bn254_pairing(spec, input, gas_limit)
+    }
     if addr.lo == 9 && spec.has_cancun() {
         return precompile_blake2f(input, gas_limit)
     }
-    // Fail closed for unimplemented recognized precompiles (`0x06..=0x08` Byzantium+, `0x0a` Cancun)
-    // and any unrecognized address: consumes all forwarded gas and returns 0 on CALL stack.
+    if addr.lo == 10 && spec.has_cancun() {
+        return precompile_kzg_point_evaluation(input, gas_limit)
+    }
     PrecompileOutcome.Error
 }
 
@@ -184,6 +194,76 @@ priv fn precompile_identity(input: [u8], gas_limit: u64) -> PrecompileOutcome {
 }
 
 // =============================================================================
+// 0x06: BN254 ecAdd (EIP-196 / EIP-1108: 150 gas Cancun, 500 gas Byzantium)
+// =============================================================================
+
+priv fn precompile_bn254_add(spec: SpecId, input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    let cost: u64 = if spec.has_cancun() {
+        BN254_ECADD_GAS_CANCUN
+    } else {
+        BN254_ECADD_GAS_BYZANTIUM
+    }
+    if gas_limit < cost {
+        return PrecompileOutcome.OutOfGas
+    }
+    match bn254_ecadd(input) {
+        .Some(out) => PrecompileOutcome.Ok { gas_used: cost, output: move out }
+        .None => PrecompileOutcome.Error
+    }
+}
+
+// =============================================================================
+// 0x07: BN254 ecMul (EIP-196 / EIP-1108: 6000 gas Cancun, 40000 gas Byzantium)
+// =============================================================================
+
+priv fn precompile_bn254_mul(spec: SpecId, input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    let cost: u64 = if spec.has_cancun() {
+        BN254_ECMUL_GAS_CANCUN
+    } else {
+        BN254_ECMUL_GAS_BYZANTIUM
+    }
+    if gas_limit < cost {
+        return PrecompileOutcome.OutOfGas
+    }
+    match bn254_ecmul(input) {
+        .Some(out) => PrecompileOutcome.Ok { gas_used: cost, output: move out }
+        .None => PrecompileOutcome.Error
+    }
+}
+
+// =============================================================================
+// 0x08: BN254 ecPairing (EIP-197 / EIP-1108)
+// =============================================================================
+
+priv fn precompile_bn254_pairing(spec: SpecId, input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    if (input.len() % 192) != 0 {
+        return PrecompileOutcome.Error
+    }
+    let pairs: u64 = input.len() / 192
+    let base: u64 = if spec.has_cancun() {
+        BN254_PAIRING_BASE_GAS_CANCUN
+    } else {
+        BN254_PAIRING_BASE_GAS_BYZANTIUM
+    }
+    let per_pair: u64 = if spec.has_cancun() {
+        BN254_PAIRING_PER_PAIR_GAS_CANCUN
+    } else {
+        BN254_PAIRING_PER_PAIR_GAS_BYZANTIUM
+    }
+    if pairs > (std.u64.MAX - base) / per_pair {
+        return PrecompileOutcome.OutOfGas
+    }
+    let cost: u64 = base + pairs * per_pair
+    if gas_limit < cost {
+        return PrecompileOutcome.OutOfGas
+    }
+    match bn254_ecpairing(input) {
+        .Some(out) => PrecompileOutcome.Ok { gas_used: cost, output: move out }
+        .None => PrecompileOutcome.Error
+    }
+}
+
+// =============================================================================
 // 0x09: BLAKE2f (EIP-152, gas = rounds)
 // =============================================================================
 
@@ -208,6 +288,21 @@ priv fn precompile_blake2f(input: [u8], gas_limit: u64) -> PrecompileOutcome {
             out.push_bytes(digest)
             PrecompileOutcome.Ok { gas_used: rounds, output: move out }
         }
+        .None => PrecompileOutcome.Error
+    }
+}
+
+// =============================================================================
+// 0x0a: KZG Point Evaluation (EIP-4844 Cancun, 50,000 gas)
+// =============================================================================
+
+priv fn precompile_kzg_point_evaluation(input: [u8], gas_limit: u64) -> PrecompileOutcome {
+    let cost: u64 = KZG_POINT_EVALUATION_GAS
+    if gas_limit < cost {
+        return PrecompileOutcome.OutOfGas
+    }
+    match kzg_point_evaluation(input) {
+        .Some(out) => PrecompileOutcome.Ok { gas_used: cost, output: move out }
         .None => PrecompileOutcome.Error
     }
 }

@@ -138,6 +138,41 @@ fn assemble_nested_calls() -> (Vec<u8>, Vec<u8>) {
     (c, callee)
 }
 
+fn hex_decode(s: &str) -> Vec<u8> {
+    assert!(s.len() % 2 == 0);
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex"))
+        .collect()
+}
+
+fn assemble_fib50000() -> Vec<u8> {
+    hex_decode("6000600161c3505b80156019576001900391810190916007565b505060005260206000f3")
+}
+
+fn assemble_bn254_ecpairing_2p() -> Vec<u8> {
+    let hex = concat!(
+        "610180601b5f3960206101806101805f60085afa506020610180f3",
+        "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002",
+        "203e205db4f19b37b60121b83a7333706db86431c6d835849957ed8c3928ad7927dc7234fd11d3e8c36c59277c3e6f149d5cd3cfa9a62aee49f8130962b4b3b9195e8aa5b7827463722b8c153931579d3505566b4edf48d498e185f0509de15204bb53b8977e5f92a0bc372742c4830944a59b4fe6b1c0466e2a6dad122b5d2e",
+        "030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd31a76dae6d3272396d0cbe61fced2bc532edac647851e3ac53ce1cc9c7e645a83",
+        "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa",
+    );
+    hex_decode(hex)
+}
+
+fn assemble_kzg_point_eval() -> Vec<u8> {
+    let hex = concat!(
+        "60c060175f39604060c060c05f600a5afa50604060c0f3",
+        "01e798154708fe7789429634053cbf9f99b619f9f084048927333fce637f549b",
+        "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000",
+        "1522a4a7f34e1ea350ae07c29c96c7e79655aa926122e95fe69fcbd932ca49e9",
+        "8f59a8d2a1a625a17f3fea0fe5eb8c896db3764f3185481bc22f91b4aaffcca25f26936857bc3a7c2539ea8ec3a952b7",
+        "a62ad71d14c5719385c0686f1871430475bf3a00f0aa3f7b8dd99a9abc2160744faf0070725e00b60ad9a026a15b1a8c",
+    );
+    hex_decode(hex)
+}
+
 fn hex_str(b: &[u8]) -> String {
     b.iter().map(|x| format!("{:02x}", x)).collect()
 }
@@ -190,7 +225,8 @@ fn run_bench(name: &str, code: &[u8], extra: Option<(Address, &[u8])>, iters: u3
 
     let mut last_out = Vec::new();
     let mut last_gas = 0u64;
-    for _ in 0..10 {
+    let warmup = if iters < 100 { 2 } else { 10 };
+    for _ in 0..warmup {
         let res = evm.transact().expect("revm transact");
         match res.result {
             ExecutionResult::Success {
@@ -242,4 +278,10 @@ fn main() {
         Some((Address::with_last_byte(0x99), &callee_code)),
         1000,
     );
+    let fib50k = assemble_fib50000();
+    let bn254 = assemble_bn254_ecpairing_2p();
+    let kzg = assemble_kzg_point_eval();
+    run_bench("fib_50000", &fib50k, None, 50);
+    run_bench("bn254_ecpairing_2p", &bn254, None, 20);
+    run_bench("kzg_point_eval", &kzg, None, 10);
 }

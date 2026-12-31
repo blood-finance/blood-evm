@@ -139,8 +139,37 @@ priv fn copy_padded_into_mem(
     }
 }
 
+/// Computes the Ethereum GeneralStateTests synthetic block hash `keccak256(ascii_decimal(n))`.
+priv fn synthetic_block_hash(n: u64) -> blood_u256.U256 {
+    let buf: [u8; 20] = [0u8; 20]
+    let pos: u64 = 20
+    let v: u64 = n
+    if v == 0 {
+        pos = 19
+        buf[19] = '0'
+    } else {
+        while v > 0 {
+            pos -= 1
+            buf[pos] = (48u64 + (v % 10)).to_u8()
+            v /= 10
+        }
+    }
+    let digest: [u8; 32] = keccak256(buf[pos..20])
+    blood_u256.U256.from_be_bytes(digest) ?? blood_u256.ZERO
+}
+
+@inline
+priv fn stack_set(mut stack: Vec<blood_u256.U256>, idx: u64, val: blood_u256.U256) {
+    if idx == stack.len() {
+        stack.push(val)
+    } else {
+        stack[idx] = val
+    }
+}
+
 /// Core Cancun/Constantinople/Frontier EVM frame interpreter.
-/// Uses a fixed stack array `[U256; 1024]` and cached `JUMPDEST` validity table for `-O3` speed.
+/// Uses a heap-backed `Vec<U256>` stack (preventing native stack overflow at depth 1024)
+/// and cached `JUMPDEST` validity table for `-O3` speed.
 pub fn run_frame(
     spec: SpecId,
     block: BlockEnv,
@@ -149,7 +178,7 @@ pub fn run_frame(
     trace_enabled: bool,
     mut trace: Vec<TraceStep>,
 ) -> FrameResult {
-    let stack: [blood_u256.U256; 1024] = [blood_u256.ZERO; 1024]
+    let stack: Vec<blood_u256.U256> = Vec.with_capacity<blood_u256.U256>(32)
     let sp: u64 = 0
     let mem: Vec<u8> = Vec.new<u8>()
     let mem_words: u64 = 0
@@ -506,7 +535,7 @@ pub fn run_frame(
             // ADDRESS
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = frame.address.to_u256()
+            stack_set(mut stack, sp, frame.address.to_u256())
             sp += 1
             pc += 1
             continue
@@ -527,7 +556,7 @@ pub fn run_frame(
             // ORIGIN
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = frame.origin.to_u256()
+            stack_set(mut stack, sp, frame.origin.to_u256())
             sp += 1
             pc += 1
             continue
@@ -536,7 +565,7 @@ pub fn run_frame(
             // CALLER
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = frame.caller.to_u256()
+            stack_set(mut stack, sp, frame.caller.to_u256())
             sp += 1
             pc += 1
             continue
@@ -545,7 +574,7 @@ pub fn run_frame(
             // CALLVALUE
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = frame.value
+            stack_set(mut stack, sp, frame.value)
             sp += 1
             pc += 1
             continue
@@ -574,7 +603,7 @@ pub fn run_frame(
             // CALLDATASIZE
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = blood_u256.U256.from_u64(frame.calldata.len())
+            stack_set(mut stack, sp, blood_u256.U256.from_u64(frame.calldata.len()))
             sp += 1
             pc += 1
             continue
@@ -602,7 +631,7 @@ pub fn run_frame(
             // CODESIZE
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = blood_u256.U256.from_u64(code_len)
+            stack_set(mut stack, sp, blood_u256.U256.from_u64(code_len))
             sp += 1
             pc += 1
             continue
@@ -630,7 +659,7 @@ pub fn run_frame(
             // GASPRICE
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = frame.gas_price
+            stack_set(mut stack, sp, frame.gas_price)
             sp += 1
             pc += 1
             continue
@@ -676,7 +705,7 @@ pub fn run_frame(
             if !spec.has_byzantium() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = blood_u256.U256.from_u64(ret_data.len())
+            stack_set(mut stack, sp, blood_u256.U256.from_u64(ret_data.len()))
             sp += 1
             pc += 1
             continue
@@ -740,6 +769,8 @@ pub fn run_frame(
                     if req_n < cur_n && (cur_n - req_n) <= 256 {
                         if block.block_hashes.get_view(req_n) is .Some(bh) {
                             res = bh.value
+                        } else if block.synthetic_block_hashes {
+                            res = synthetic_block_hash(req_n)
                         }
                     }
                 }
@@ -752,7 +783,7 @@ pub fn run_frame(
             // COINBASE
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = block.coinbase.to_u256()
+            stack_set(mut stack, sp, block.coinbase.to_u256())
             sp += 1
             pc += 1
             continue
@@ -761,7 +792,7 @@ pub fn run_frame(
             // TIMESTAMP
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = block.timestamp
+            stack_set(mut stack, sp, block.timestamp)
             sp += 1
             pc += 1
             continue
@@ -770,7 +801,7 @@ pub fn run_frame(
             // NUMBER
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = block.number
+            stack_set(mut stack, sp, block.number)
             sp += 1
             pc += 1
             continue
@@ -779,7 +810,7 @@ pub fn run_frame(
             // PREVRANDAO / DIFFICULTY
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = block.prevrandao
+            stack_set(mut stack, sp, block.prevrandao)
             sp += 1
             pc += 1
             continue
@@ -788,7 +819,7 @@ pub fn run_frame(
             // GASLIMIT
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = block.gas_limit
+            stack_set(mut stack, sp, block.gas_limit)
             sp += 1
             pc += 1
             continue
@@ -798,7 +829,7 @@ pub fn run_frame(
             if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = block.chain_id
+            stack_set(mut stack, sp, block.chain_id)
             sp += 1
             pc += 1
             continue
@@ -808,7 +839,7 @@ pub fn run_frame(
             if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_LOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = state.balance_of(frame.address)
+            stack_set(mut stack, sp, state.balance_of(frame.address))
             sp += 1
             pc += 1
             continue
@@ -818,7 +849,7 @@ pub fn run_frame(
             if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = block.basefee
+            stack_set(mut stack, sp, block.basefee)
             sp += 1
             pc += 1
             continue
@@ -847,7 +878,7 @@ pub fn run_frame(
             if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = block.blob_basefee
+            stack_set(mut stack, sp, block.blob_basefee)
             sp += 1
             pc += 1
             continue
@@ -980,7 +1011,7 @@ pub fn run_frame(
             // PC
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = blood_u256.U256.from_u64(pc)
+            stack_set(mut stack, sp, blood_u256.U256.from_u64(pc))
             sp += 1
             pc += 1
             continue
@@ -989,7 +1020,7 @@ pub fn run_frame(
             // MSIZE
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = blood_u256.U256.from_u64(mem_words * 32)
+            stack_set(mut stack, sp, blood_u256.U256.from_u64(mem_words * 32))
             sp += 1
             pc += 1
             continue
@@ -998,7 +1029,7 @@ pub fn run_frame(
             // GAS
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = blood_u256.U256.from_u64(gas_left)
+            stack_set(mut stack, sp, blood_u256.U256.from_u64(gas_left))
             sp += 1
             pc += 1
             continue
@@ -1087,7 +1118,7 @@ pub fn run_frame(
             if !spec.has_cancun() { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.InvalidOpcode }, gas_remaining: 0 } }
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_BASE) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = blood_u256.ZERO
+            stack_set(mut stack, sp, blood_u256.ZERO)
             sp += 1
             pc += 1
             continue
@@ -1107,7 +1138,7 @@ pub fn run_frame(
                 for i in 0..n {
                     acc = (acc << 8) | code[imm_start + i].to_u64()
                 }
-                stack[sp] = blood_u256.U256.from_u64(acc)
+                stack_set(mut stack, sp, blood_u256.U256.from_u64(acc))
             } else {
                 let buf: [u8; 32] = [0u8; 32]
                 let dest_start: u64 = 32 - n
@@ -1115,7 +1146,7 @@ pub fn run_frame(
                     let b: u8 = if imm_start + i < code_len { code[imm_start + i] } else { 0u8 }
                     buf[dest_start + i] = b
                 }
-                stack[sp] = blood_u256.U256.from_be_bytes(buf) ?? blood_u256.ZERO
+                stack_set(mut stack, sp, blood_u256.U256.from_be_bytes(buf) ?? blood_u256.ZERO)
             }
             sp += 1
             pc += 1 + n
@@ -1130,7 +1161,8 @@ pub fn run_frame(
             if sp < depth_n { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackUnderflow }, gas_remaining: 0 } }
             if sp >= 1024 { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.StackOverflow }, gas_remaining: 0 } }
             if !charge_gas(mut gas_left, GAS_VERYLOW) { return FrameResult { outcome: ExecutionOutcome.Halt { reason: HaltReason.OutOfGas }, gas_remaining: 0 } }
-            stack[sp] = stack[sp - depth_n]
+            let dup_val: blood_u256.U256 = stack[sp - depth_n]
+            stack_set(mut stack, sp, dup_val)
             sp += 1
             pc += 1
             continue
@@ -1240,7 +1272,7 @@ pub fn run_frame(
             let sender_bal: blood_u256.U256 = state.balance_of(frame.address)
             let sender_nonce: u64 = state.nonce_of(frame.address)
             if frame.depth >= MAX_CALL_DEPTH || blood_u256.lt(sender_bal, val) || sender_nonce == std.u64.MAX {
-                stack[sp] = blood_u256.ZERO
+                stack_set(mut stack, sp, blood_u256.ZERO)
                 sp += 1
                 pc += 1
                 continue
@@ -1261,7 +1293,7 @@ pub fn run_frame(
 
             // Address collision check (consumes forwarded gas, pushes 0).
             if state.has_create_collision(new_addr) {
-                stack[sp] = blood_u256.ZERO
+                stack_set(mut stack, sp, blood_u256.ZERO)
                 sp += 1
                 pc += 1
                 continue
@@ -1303,23 +1335,23 @@ pub fn run_frame(
                     let deposit_gas: u64 = dep_len * GAS_CODE_DEPOSIT_PER_BYTE
                     if invalid_ef || too_big || child_res.gas_remaining < deposit_gas {
                         state.revert(cp)
-                        stack[sp] = blood_u256.ZERO
+                        stack_set(mut stack, sp, blood_u256.ZERO)
                     } else {
                         let rem_after_dep: u64 = child_res.gas_remaining - deposit_gas
                         gas_left += rem_after_dep
                         state.deploy_code(new_addr, output)
-                        stack[sp] = new_addr.to_u256()
+                        stack_set(mut stack, sp, new_addr.to_u256())
                     }
                 }
                 .Revert { output } => {
                     state.revert(cp)
                     gas_left += child_res.gas_remaining
                     ret_data = move output
-                    stack[sp] = blood_u256.ZERO
+                    stack_set(mut stack, sp, blood_u256.ZERO)
                 }
                 .Halt { .. } => {
                     state.revert(cp)
-                    stack[sp] = blood_u256.ZERO
+                    stack_set(mut stack, sp, blood_u256.ZERO)
                 }
             }
             sp += 1
@@ -1396,7 +1428,7 @@ pub fn run_frame(
             // Depth or balance failure pushes 0 and refunds child_gas without halting parent.
             if frame.depth >= MAX_CALL_DEPTH || (has_value_arg && blood_u256.lt(state.balance_of(frame.address), call_val)) {
                 gas_left += child_gas
-                stack[sp] = blood_u256.ZERO
+                stack_set(mut stack, sp, blood_u256.ZERO)
                 sp += 1
                 pc += 1
                 continue
@@ -1423,11 +1455,11 @@ pub fn run_frame(
                             mem[ret_off + i] = output[i]
                         }
                         ret_data = move output
-                        stack[sp] = blood_u256.ONE
+                        stack_set(mut stack, sp, blood_u256.ONE)
                     }
                     .OutOfGas | .Error => {
                         state.revert(cp)
-                        stack[sp] = blood_u256.ZERO
+                        stack_set(mut stack, sp, blood_u256.ZERO)
                     }
                 }
                 sp += 1
@@ -1447,7 +1479,7 @@ pub fn run_frame(
             if child_code.is_empty() {
                 // Empty account call succeeds immediately and returns all forwarded gas!
                 gas_left += child_gas
-                stack[sp] = blood_u256.ONE
+                stack_set(mut stack, sp, blood_u256.ONE)
                 sp += 1
                 pc += 1
                 continue
@@ -1486,7 +1518,7 @@ pub fn run_frame(
                         mem[ret_off + i] = output[i]
                     }
                     ret_data = move output
-                    stack[sp] = blood_u256.ONE
+                    stack_set(mut stack, sp, blood_u256.ONE)
                 }
                 .Revert { output } => {
                     state.revert(cp)
@@ -1496,11 +1528,11 @@ pub fn run_frame(
                         mem[ret_off + i] = output[i]
                     }
                     ret_data = move output
-                    stack[sp] = blood_u256.ZERO
+                    stack_set(mut stack, sp, blood_u256.ZERO)
                 }
                 .Halt { .. } => {
                     state.revert(cp)
-                    stack[sp] = blood_u256.ZERO
+                    stack_set(mut stack, sp, blood_u256.ZERO)
                 }
             }
             sp += 1

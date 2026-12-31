@@ -2,8 +2,9 @@ namespace blood_evm_cli
 
 const CLI_DEFAULT_GAS: u64 = 30_000_000
 const CLI_MAX_GAS: u64 = 100_000_000
-const MAX_VECTOR_DIR_DEPTH: u64 = 8
+const MAX_VECTOR_DIR_DEPTH: u64 = 12
 const MAX_VECTOR_JSON_BYTES: u64 = 2_097_152
+const MAX_STATE_TEST_JSON_BYTES: u64 = 67_108_864
 
 priv fn write_line(s: str) needs { std.sys.Stdio } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1)
@@ -66,6 +67,45 @@ priv fn json_field_str(obj: std.json.Value, key: str) -> str {
         }
     }
     ""
+}
+
+priv fn json_field_u64(obj: std.json.Value, key: str) -> u64 {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            return n
+        }
+        if v.as_str() is .Some(s) {
+            return parse_hex_u64_lenient(s)
+        }
+    }
+    0
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0 {
+        return true
+    }
+    let hlen: u64 = hb.len()
+    if nlen > hlen {
+        return false
+    }
+    let limit: u64 = hlen - nlen
+    for i in 0..(limit + 1) {
+        let matched: bool = for j in 0..nlen {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
 }
 
 priv fn parse_spec_strict(name: str) -> Option<blood_evm.SpecId> {
@@ -509,6 +549,407 @@ priv fn cmd_verify_vectors(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     0u8
 }
 
+priv fn populate_state_from_pre(pre_v: std.json.Value) -> blood_evm.WorldState {
+    let state: blood_evm.WorldState = blood_evm.WorldState.new()
+    match pre_v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let addr: blood_evm.Address = parse_address_lenient(keys[i])
+                let acc_v = values[i]
+                let bal: blood_u256.U256 = parse_hex_u256_lenient(json_field_str(acc_v, "balance"))
+                let nonce: u64 = parse_hex_u64_lenient(json_field_str(acc_v, "nonce"))
+                let code: Vec<u8> = parse_hex_bytes_lenient(json_field_str(acc_v, "code"))
+                state.set_account(addr, bal, nonce, code)
+                if acc_v.get_view("storage") is .Some(st_v) {
+                    match st_v {
+                        .Object { keys: skeys, values: svals } => {
+                            for si in 0..skeys.len() {
+                                let slot: blood_u256.U256 = parse_hex_u256_lenient(skeys[si])
+                                let val_str: str = svals[si].as_str() ?? "0x0"
+                                let val: blood_u256.U256 = parse_hex_u256_lenient(val_str)
+                                state.set_storage(addr, slot, val)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    state
+}
+
+priv fn parse_access_list_json(al_v: std.json.Value) -> Vec<blood_evm.AccessListItem> {
+    let out: Vec<blood_evm.AccessListItem> = Vec.new<blood_evm.AccessListItem>()
+    match al_v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let addr: blood_evm.Address = parse_address_lenient(json_field_str(item, "address"))
+                let skeys: Vec<blood_u256.U256> = Vec.new<blood_u256.U256>()
+                if item.get_view("storageKeys") is .Some(sk_v) {
+                    match sk_v {
+                        .List { items: k_arr } => {
+                            for ki in 0..k_arr.len() {
+                                let ks: str = k_arr[ki].as_str() ?? "0x0"
+                                skeys.push(parse_hex_u256_lenient(ks))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(blood_evm.AccessListItem {
+                    address: addr,
+                    storage_keys: move skeys,
+                })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn json_array_str_at(obj: std.json.Value, key: str, idx: u64) -> str {
+    if obj.get_view(key) is .Some(arr_v) {
+        match arr_v {
+            .List { items } => {
+                if idx < items.len() {
+                    return items[idx].as_str() ?? ""
+                }
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+priv fn verify_state_test_case(
+    name: str,
+    tc: std.json.Value,
+    max_failures: u64,
+    mut passed: u64,
+    mut failed: u64,
+    mut total: u64,
+) needs { std.sys.Stdio } {
+    let post_v = match tc.get_view("post") {
+        .Some(v) => v
+        .None => { return }
+    }
+    let cancun_v = match post_v.get_view("Cancun") {
+        .Some(v) => v
+        .None => { return }
+    }
+    let env_v = match tc.get_view("env") {
+        .Some(v) => v
+        .None => { return }
+    }
+    let pre_v = match tc.get_view("pre") {
+        .Some(v) => v
+        .None => { return }
+    }
+    let tx_v = match tc.get_view("transaction") {
+        .Some(v) => v
+        .None => { return }
+    }
+
+    // Parse BlockEnv fields once per test case.
+    let coinbase: blood_evm.Address = parse_address_lenient(json_field_str(env_v, "currentCoinbase"))
+    let block_gas_limit: blood_u256.U256 = parse_hex_u256_lenient(json_field_str(env_v, "currentGasLimit"))
+    let block_number: blood_u256.U256 = parse_hex_u256_lenient(json_field_str(env_v, "currentNumber"))
+    let block_timestamp: blood_u256.U256 = parse_hex_u256_lenient(json_field_str(env_v, "currentTimestamp"))
+    let rand_str: str = json_field_str(env_v, "currentRandom")
+    let prevrandao: blood_u256.U256 = if rand_str != "" {
+        parse_hex_u256_lenient(rand_str)
+    } else {
+        parse_hex_u256_lenient(json_field_str(env_v, "currentDifficulty"))
+    }
+    let basefee: blood_u256.U256 = parse_hex_u256_lenient(json_field_str(env_v, "currentBaseFee"))
+    let excess_blob_gas: u64 = parse_hex_u64_lenient(json_field_str(env_v, "currentExcessBlobGas"))
+    let blob_basefee: blood_u256.U256 = blood_evm.calc_blob_base_fee(excess_blob_gas)
+
+    // Parse shared transaction fields once per test case.
+    let sender: blood_evm.Address = parse_address_lenient(json_field_str(tx_v, "sender"))
+    let nonce: u64 = parse_hex_u64_lenient(json_field_str(tx_v, "nonce"))
+    let to_str: str = json_field_str(tx_v, "to")
+    let to_opt: Option<blood_evm.Address> = if to_str == "" {
+        .None
+    } else {
+        .Some(parse_address_lenient(to_str))
+    }
+    let is_type4_tx: bool = tx_v.get_view("authorizationList").is_some()
+
+    let gas_price: blood_u256.U256 = blood_u256.ZERO
+    let max_priority_fee_per_gas: Option<blood_u256.U256> = .None
+    if tx_v.get_view("maxFeePerGas") is .Some(mf_v) {
+        gas_price = parse_hex_u256_lenient(mf_v.as_str() ?? "0x0")
+        let mp_str: str = json_field_str(tx_v, "maxPriorityFeePerGas")
+        max_priority_fee_per_gas = .Some(parse_hex_u256_lenient(mp_str))
+    } else {
+        gas_price = parse_hex_u256_lenient(json_field_str(tx_v, "gasPrice"))
+    }
+
+    let max_fee_per_blob_gas: Option<blood_u256.U256> = if tx_v.get_view("maxFeePerBlobGas") is .Some(mb_v) {
+        .Some(parse_hex_u256_lenient(mb_v.as_str() ?? "0x0"))
+    } else {
+        .None
+    }
+    let shared_blob_hashes: Vec<blood_evm.B256> = Vec.new<blood_evm.B256>()
+    if tx_v.get_view("blobVersionedHashes") is .Some(bh_v) {
+        match bh_v {
+            .List { items: bh_arr } => {
+                for bi in 0..bh_arr.len() {
+                    let bs: str = bh_arr[bi].as_str() ?? "0x0"
+                    shared_blob_hashes.push(blood_evm.B256.from_u256(parse_hex_u256_lenient(bs)))
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match cancun_v {
+        .List { items: entries } => {
+            for ei in 0..entries.len() {
+                total += 1
+                let entry = entries[ei]
+                let idx_data: u64 = 0
+                let idx_gas: u64 = 0
+                let idx_value: u64 = 0
+                if entry.get_view("indexes") is .Some(idx_v) {
+                    idx_data = json_field_u64(idx_v, "data")
+                    idx_gas = json_field_u64(idx_v, "gas")
+                    idx_value = json_field_u64(idx_v, "value")
+                }
+
+                let block: blood_evm.BlockEnv = blood_evm.BlockEnv.default()
+                block.coinbase = coinbase
+                block.gas_limit = block_gas_limit
+                block.number = block_number
+                block.timestamp = block_timestamp
+                block.prevrandao = prevrandao
+                block.basefee = basefee
+                block.blob_basefee = blob_basefee
+                block.chain_id = blood_u256.ONE
+                block.synthetic_block_hashes = true
+
+                let state: blood_evm.WorldState = populate_state_from_pre(pre_v)
+                let evm: blood_evm.Evm = blood_evm.Evm.with_env(blood_evm.SpecId.Cancun, move block, move state)
+
+                let data_bytes: Vec<u8> = parse_hex_bytes_lenient(json_array_str_at(tx_v, "data", idx_data))
+                let gas_limit: u64 = parse_hex_u64_lenient(json_array_str_at(tx_v, "gasLimit", idx_gas))
+                let value: blood_u256.U256 = parse_hex_u256_lenient(json_array_str_at(tx_v, "value", idx_value))
+
+                let access_list: Vec<blood_evm.AccessListItem> = Vec.new<blood_evm.AccessListItem>()
+                if tx_v.get_view("accessLists") is .Some(als_v) {
+                    match als_v {
+                        .List { items: al_arr } => {
+                            if idx_data < al_arr.len() {
+                                access_list = parse_access_list_json(al_arr[idx_data])
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let blob_hashes: Vec<blood_evm.B256> = Vec.with_capacity<blood_evm.B256>(shared_blob_hashes.len())
+                for bi in 0..shared_blob_hashes.len() {
+                    blob_hashes.push(shared_blob_hashes[bi])
+                }
+
+                let tx: blood_evm.TxEnv = blood_evm.TxEnv {
+                    origin: sender,
+                    caller: sender,
+                    to: to_opt,
+                    value,
+                    data: move data_bytes,
+                    gas_limit,
+                    gas_price,
+                    max_priority_fee_per_gas,
+                    max_fee_per_blob_gas,
+                    is_type4_tx,
+                    nonce,
+                    access_list: move access_list,
+                    blob_hashes: move blob_hashes,
+                }
+
+                let res: blood_evm.ExecutionResult = evm.transact(move tx)
+                let expect_exc: str = json_field_str(entry, "expectException")
+                let want_hash: str = json_field_str(entry, "hash")
+                let want_logs: str = json_field_str(entry, "logs")
+                if expect_exc != "" {
+                    if !res.tx_invalid {
+                        failed += 1
+                        if failed <= max_failures {
+                            write_line("FAIL ${name} [d=${idx_data},g=${idx_gas},v=${idx_value}]: expected exception '${expect_exc}', but tx executed (gas_used=${res.gas_used})")
+                        }
+                    } else {
+                        let got_hash: str = blood_evm.world_state_root(evm.state).to_hex()
+                        let got_logs_arr: [u8; 32] = blood_evm.compute_logs_hash(res.logs)
+                        let got_logs: str = blood_evm.hex_encode_prefixed(got_logs_arr)
+                        if got_hash == want_hash && got_logs == want_logs {
+                            passed += 1
+                        } else {
+                            failed += 1
+                            if failed <= max_failures {
+                                write_line("FAIL ${name} [d=${idx_data},g=${idx_gas},v=${idx_value}]: rejected tx root/logs mismatch got_hash=${got_hash} want_hash=${want_hash}")
+                            }
+                        }
+                    }
+                } else {
+                    if res.tx_invalid {
+                        failed += 1
+                        if failed <= max_failures {
+                            let rsn: str = match res.outcome {
+                                .Halt { reason } => std.text.show(reason)
+                                _ => "unknown"
+                            }
+                            write_line("FAIL ${name} [d=${idx_data},g=${idx_gas},v=${idx_value}]: unexpected tx rejection (${rsn})")
+                        }
+                    } else {
+                        let got_hash: str = blood_evm.world_state_root(evm.state).to_hex()
+                        let got_logs_arr: [u8; 32] = blood_evm.compute_logs_hash(res.logs)
+                        let got_logs: str = blood_evm.hex_encode_prefixed(got_logs_arr)
+                        if got_hash == want_hash && got_logs == want_logs {
+                            passed += 1
+                        } else {
+                            failed += 1
+                            if failed <= max_failures {
+                                if got_hash != want_hash {
+                                    write_line("FAIL ${name} [d=${idx_data},g=${idx_gas},v=${idx_value}]: state_root got=${got_hash} want=${want_hash} gas_used=${res.gas_used}")
+                                } else {
+                                    write_line("FAIL ${name} [d=${idx_data},g=${idx_gas},v=${idx_value}]: logs_hash got=${got_logs} want=${want_logs}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn cmd_verify_state_tests(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: blood-evm verify-state-tests <path> [--filter SUBSTR] [--max-failures N]")
+        return 2u8
+    }
+    let target_path: str = args[1]
+    let filter: str = ""
+    let max_failures: u64 = 30
+    let i: u64 = 2
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--filter" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("blood-evm: missing value for --filter")
+                return 2u8
+            }
+            filter = args[i + 1]
+            i += 2
+        } else if arg == "--max-failures" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("blood-evm: missing value for --max-failures")
+                return 2u8
+            }
+            max_failures = std.num.parse_u64(args[i + 1]) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("blood-evm: invalid --max-failures '${args[i + 1]}'")
+                    return 2u8
+                }
+            }
+            i += 2
+        } else {
+            std.sys.Stdio.eprintln("blood-evm: unknown flag '${arg}'")
+            return 2u8
+        }
+    }
+
+    let files: Vec<str> = Vec.new<str>()
+    let root_st: std.sys.Stat = try {
+        std.sys.Fs.stat(target_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-evm: cannot stat '${target_path}'")
+            return 2u8
+        }
+    }
+    match root_st.kind {
+        .Dir => { collect_json_files(target_path, 0, mut files) }
+        .File => { files.push(target_path.clone()) }
+        _ => {
+            std.sys.Stdio.eprintln("blood-evm: '${target_path}' is not a file or directory")
+            return 2u8
+        }
+    }
+
+    let t0: u64 = std.perf.now_ns()
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let total: u64 = 0
+    let files_processed: u64 = 0
+
+    for fi in 0..files.len() {
+        let path: str = files[fi]
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                failed += 1
+                total += 1
+                write_line("FAIL stat ${path}")
+                continue
+            }
+        }
+        if st.len > MAX_STATE_TEST_JSON_BYTES {
+            failed += 1
+            total += 1
+            write_line("FAIL ${path}: size ${st.len} exceeds ${MAX_STATE_TEST_JSON_BYTES} byte limit")
+            continue
+        }
+        let text: str = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                failed += 1
+                total += 1
+                write_line("FAIL reading ${path}")
+                continue
+            }
+        }
+        let doc: std.json.Value = try {
+            std.json.Value.parse(text)?
+        } catch {
+            std.json.Bad { .. } => {
+                failed += 1
+                total += 1
+                write_line("FAIL parsing JSON ${path}")
+                continue
+            }
+        }
+        files_processed += 1
+        match doc {
+            .Object { keys, values } => {
+                for ci in 0..keys.len() {
+                    let tname: str = keys[ci]
+                    if filter != "" && !str_contains(path, filter) && !str_contains(tname, filter) {
+                        continue
+                    }
+                    verify_state_test_case(tname, values[ci], max_failures, mut passed, mut failed, mut total)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000
+    write_line("${passed} / ${total} official Ethereum Cancun GeneralStateTests PASSED (${failed} failed, ${files_processed} files, ${elapsed_ms} ms)")
+    if total == 0 || failed != 0 {
+        return 1u8
+    }
+    0u8
+}
+
 priv fn run_one_bench(
     name: str,
     code_hex: str,
@@ -536,7 +977,8 @@ priv fn run_one_bench(
     let last_out: Vec<u8> = Vec.new<u8>()
 
     // Warmup
-    for _ in 0..10 {
+    let warmup: u64 = if iters < 100 { 2 } else { 10 }
+    for _ in 0..warmup {
         let tx: blood_evm.TxEnv = blood_evm.TxEnv {
             origin: caller,
             caller,
@@ -545,6 +987,9 @@ priv fn run_one_bench(
             data: Vec.new<u8>(),
             gas_limit: 30_000_000,
             gas_price: blood_u256.ZERO,
+            max_priority_fee_per_gas: .None,
+            max_fee_per_blob_gas: .None,
+            is_type4_tx: false,
             nonce: 0,
             access_list: Vec.new<blood_evm.AccessListItem>(),
             blob_hashes: Vec.new<blood_evm.B256>(),
@@ -573,6 +1018,9 @@ priv fn run_one_bench(
                 data: Vec.new<u8>(),
                 gas_limit: 30_000_000,
                 gas_price: blood_u256.ZERO,
+                max_priority_fee_per_gas: .None,
+                max_fee_per_blob_gas: .None,
+                is_type4_tx: false,
                 nonce: 0,
                 access_list: Vec.new<blood_evm.AccessListItem>(),
                 blob_hashes: Vec.new<blood_evm.B256>(),
@@ -621,23 +1069,42 @@ priv fn cmd_bench() -> u8 needs { std.sys.Stdio } {
         .Some((blood_evm.Address.from_u64(0x99), "5f355f5401805f555f5260ee60205fa160205ff3")),
         1000,
     )
+    run_one_bench(
+        "fib_50000",
+        "6000600161c3505b80156019576001900391810190916007565b505060005260206000f3",
+        .None,
+        50,
+    )
+    run_one_bench(
+        "bn254_ecpairing_2p",
+        "610180601b5f3960206101806101805f60085afa506020610180f300000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002203e205db4f19b37b60121b83a7333706db86431c6d835849957ed8c3928ad7927dc7234fd11d3e8c36c59277c3e6f149d5cd3cfa9a62aee49f8130962b4b3b9195e8aa5b7827463722b8c153931579d3505566b4edf48d498e185f0509de15204bb53b8977e5f92a0bc372742c4830944a59b4fe6b1c0466e2a6dad122b5d2e030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd31a76dae6d3272396d0cbe61fced2bc532edac647851e3ac53ce1cc9c7e645a83198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa",
+        .None,
+        20,
+    )
+    run_one_bench(
+        "kzg_point_eval",
+        "60c060175f39604060c060c05f600a5afa50604060c0f301e798154708fe7789429634053cbf9f99b619f9f084048927333fce637f549b73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff000000001522a4a7f34e1ea350ae07c29c96c7e79655aa926122e95fe69fcbd932ca49e98f59a8d2a1a625a17f3fea0fe5eb8c896db3764f3185481bc22f91b4aaffcca25f26936857bc3a7c2539ea8ec3a952b7a62ad71d14c5719385c0686f1871430475bf3a00f0aa3f7b8dd99a9abc2160744faf0070725e00b60ad9a026a15b1a8c",
+        .None,
+        10,
+    )
     0u8
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args: Vec<str> = std.os.args()
     if args.len() < 1 {
-        write_line("blood-evm 0.1.0 — Pure-Blood Cancun EVM")
+        write_line("blood-evm 0.2.0 — Pure-Blood Cancun EVM")
         write_line("commands:")
         write_line("  blood-evm version")
         write_line("  blood-evm run <hex-bytecode> [--calldata HEX] [--gas N] [--spec cancun|constantinople|frontier] [--trace]")
         write_line("  blood-evm verify-vectors <vectors-dir>")
+        write_line("  blood-evm verify-state-tests <path> [--filter SUBSTR] [--max-failures N]")
         write_line("  blood-evm bench")
         return 0u8
     }
     let cmd: str = args[0]
     if cmd == "version" {
-        write_line("blood-evm 0.1.0 (Cancun/Constantinople/Frontier, core caps: [])")
+        write_line("blood-evm 0.2.0 (Cancun/Constantinople/Frontier, core caps: [])")
         return 0u8
     }
     if cmd == "run" {
@@ -650,6 +1117,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         }
         let dir: str = if args.len() == 2 { args[1] } else { "vectors" }
         return cmd_verify_vectors(dir)
+    }
+    if cmd == "verify-state-tests" {
+        return cmd_verify_state_tests(args)
     }
     if cmd == "bench" {
         if args.len() > 1 {

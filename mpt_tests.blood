@@ -1,0 +1,312 @@
+namespace blood_evm
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let bytes: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn make_raw_pair(k: str, v: str) -> (Vec<u8>, Vec<u8>) {
+    (str_to_vec(k), str_to_vec(v))
+}
+
+priv fn make_repeated_vec(b: u8, n: u64) -> Vec<u8> {
+    Vec.filled<u8>(n, b)
+}
+
+test "mpt_empty_trie_and_constants" {
+    let empty_rlp: [u8; 1] = [0x80u8]
+    assert B256.from_bytes32(keccak256(empty_rlp)) == EMPTY_TRIE_ROOT
+    assert EMPTY_TRIE_ROOT.to_hex() == "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+    assert B256.from_bytes32(keccak256([])) == EMPTY_CODE_HASH
+    assert EMPTY_CODE_HASH.to_hex() == "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+
+    let empty_entries: Vec<MptEntry> = Vec.new<MptEntry>()
+    assert mpt_root(empty_entries) == EMPTY_TRIE_ROOT
+
+    let empty_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    assert raw_mpt_root(empty_pairs) == EMPTY_TRIE_ROOT
+
+    let empty_slots: Vec<(blood_u256.U256, blood_u256.U256)> = Vec.new<(blood_u256.U256, blood_u256.U256)>()
+    assert storage_trie_root(empty_slots) == EMPTY_TRIE_ROOT
+
+    let ws: WorldState = WorldState.new()
+    assert world_state_root(ws) == EMPTY_TRIE_ROOT
+    assert ws.state_root() == EMPTY_TRIE_ROOT
+}
+
+test "mpt_hp_encode_yellow_paper_vectors" {
+    // Yellow Paper Appendix C examples:
+    // [1, 2, 3, 4, 5], extension (false) -> 0x112345
+    assert hex_encode_prefixed(hp_encode([1u8, 2u8, 3u8, 4u8, 5u8], false)) == "0x112345"
+    // [0, 1, 2, 3, 4, 5], extension (false) -> 0x00012345
+    assert hex_encode_prefixed(hp_encode([0u8, 1u8, 2u8, 3u8, 4u8, 5u8], false)) == "0x00012345"
+    // [0, 15, 1, 12, 11, 8], leaf (true) -> 0x200f1cb8
+    assert hex_encode_prefixed(hp_encode([0u8, 15u8, 1u8, 12u8, 11u8, 8u8], true)) == "0x200f1cb8"
+    // [15, 1, 12, 11, 8], leaf (true) -> 0x3f1cb8
+    assert hex_encode_prefixed(hp_encode([15u8, 1u8, 12u8, 11u8, 8u8], true)) == "0x3f1cb8"
+    // Empty nibbles: extension -> 0x00, leaf -> 0x20
+    assert hex_encode_prefixed(hp_encode([], false)) == "0x00"
+    assert hex_encode_prefixed(hp_encode([], true)) == "0x20"
+}
+
+test "mpt_official_trietests_golden_vectors" {
+    // Official Ethereum TrieTests: "puppy"
+    let puppy: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    puppy.push(make_raw_pair("do", "verb"))
+    puppy.push(make_raw_pair("dog", "puppy"))
+    puppy.push(make_raw_pair("doge", "coin"))
+    puppy.push(make_raw_pair("horse", "stallion"))
+    assert raw_mpt_root(puppy).to_hex() == "0x5991bb8c6514148a29db676a14ac506cd2cd5775ace63c30a4fe457715e9ac84"
+
+    // Order independence: scrambled insertion order MUST yield identical root.
+    let puppy_scrambled: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    puppy_scrambled.push(make_raw_pair("horse", "stallion"))
+    puppy_scrambled.push(make_raw_pair("doge", "coin"))
+    puppy_scrambled.push(make_raw_pair("do", "verb"))
+    puppy_scrambled.push(make_raw_pair("dog", "puppy"))
+    assert raw_mpt_root(puppy_scrambled) == raw_mpt_root(puppy)
+
+    // Official Ethereum TrieTests: "jeff" (doe/reindeer, dog/puppy, dogglesworth/cat)
+    let jeff: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    jeff.push(make_raw_pair("doe", "reindeer"))
+    jeff.push(make_raw_pair("dog", "puppy"))
+    jeff.push(make_raw_pair("dogglesworth", "cat"))
+    assert raw_mpt_root(jeff).to_hex() == "0x8aad789dff2f538bca5d8ea56e8abe10f4c7ba3a5dea95fea4cd6e7c3a1168d3"
+
+    // Official Ethereum TrieTests: "foo" / "food"
+    let foo: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    foo.push(make_raw_pair("foo", "bar"))
+    foo.push(make_raw_pair("food", "bass"))
+    assert raw_mpt_root(foo).to_hex() == "0x17beaa1648bafa633cda809c90c04af50fc8aed3cb40d16efbddee6fdf63c4c3"
+
+    // Official Ethereum TrieTests: "branchingTests" (a/a, b/b, c/c)
+    let br: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    br.push(make_raw_pair("c", "c"))
+    br.push(make_raw_pair("a", "a"))
+    br.push(make_raw_pair("b", "b"))
+    assert raw_mpt_root(br).to_hex() == "0x72e6c01ad0c9a7b517d4bc68a5b323287fe80f0e68f5415b4b95ecbc8ad83978"
+}
+
+test "mpt_branch_with_value_and_empty_key" {
+    // Prefix key terminates in 17th branch value slot: {"a": "1", "ab": "2"}
+    let ab: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    ab.push(make_raw_pair("ab", "2"))
+    ab.push(make_raw_pair("a", "1"))
+    assert raw_mpt_root(ab).to_hex() == "0x6a5505f8b1ed0d93705c85582aa334631df03e59983251f94ac7ce7603c18eb9"
+
+    // Empty byte key as sole leaf: {"": "val"}
+    let empty_k: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    empty_k.push(make_raw_pair("", "val"))
+    assert raw_mpt_root(empty_k).to_hex() == "0x6fb2edda7b419a69d90bc34301af9e53c0684a4f427a45db09561e31aeb9cf26"
+
+    // Empty byte key terminating at root branch 17th slot + non-empty sibling: {"": "v0", 0x01: "v1"}
+    let empty_k_br: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    let k01: Vec<u8> = Vec.new<u8>()
+    k01.push(0x01u8)
+    empty_k_br.push((move k01, str_to_vec("v1")))
+    empty_k_br.push(make_raw_pair("", "v0"))
+    assert raw_mpt_root(empty_k_br).to_hex() == "0xaaa45392a9c692fd4ce770c40168713c39be7d36d8b8b6d44f9e467e0f8e46ba"
+}
+
+test "mpt_root_always_hashed_and_32_byte_inline_boundary" {
+    // Single leaf RLP is only 5 bytes (< 32), yet root MUST still be keccak256(leaf_rlp).
+    let tiny: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    tiny.push(make_raw_pair("a", "b"))
+    assert raw_mpt_root(tiny).to_hex() == "0x09ca68268104f67d9da9c8514ebdd8c98c6667aba87016f8602a1fbefb575216"
+
+    // Exact child node boundary:
+    // Keys 0x00 and 0x10 split at depth 0; child 0 has remaining nibble [0] -> HP [0x30] (1 byte).
+    // With value length 28, child leaf RLP is 1 + 1 + 1 + 28 = 31 bytes (< 32 -> INLINED).
+    let k0_a: Vec<u8> = Vec.new<u8>()
+    k0_a.push(0x00u8)
+    let k1_a: Vec<u8> = Vec.new<u8>()
+    k1_a.push(0x10u8)
+    let p31: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    p31.push((move k0_a, make_repeated_vec('a', 28)))
+    p31.push((move k1_a, str_to_vec("b")))
+    assert raw_mpt_root(p31).to_hex() == "0x78db5215b0544b11ac1b9f7e9c58d1697acb1641b08c60186a3b7a38829cef84"
+
+    // With value length 29, child leaf RLP is 1 + 1 + 1 + 29 = 32 bytes (>= 32 -> HASHED).
+    let k0_b: Vec<u8> = Vec.new<u8>()
+    k0_b.push(0x00u8)
+    let k1_b: Vec<u8> = Vec.new<u8>()
+    k1_b.push(0x10u8)
+    let p32: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    p32.push((move k0_b, make_repeated_vec('a', 29)))
+    p32.push((move k1_b, str_to_vec("b")))
+    assert raw_mpt_root(p32).to_hex() == "0xa5786a60255e6b1b405ba43ba5fb06b4d61fcbb06532b30bbf556536155171c7"
+
+    // Long RLP byte string (>= 56 bytes) + long RLP list (>= 56 bytes).
+    let k_long: Vec<u8> = Vec.new<u8>()
+    k_long.push(0x01u8)
+    k_long.push(0x02u8)
+    let p_long: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    p_long.push((move k_long, make_repeated_vec('Z', 100)))
+    assert raw_mpt_root(p_long).to_hex() == "0x822cf24bb2ab23259bd08006553174a7153b6cc0a9591a636f604e6837e51013"
+}
+
+test "mpt_overwrites_and_deletions" {
+    // Duplicate keys use last-write-wins, and empty value deletes the key.
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    pairs.push(make_raw_pair("do", "stale"))
+    pairs.push(make_raw_pair("temp", "to_delete"))
+    pairs.push(make_raw_pair("dog", "puppy"))
+    pairs.push(make_raw_pair("do", "verb"))
+    pairs.push(make_raw_pair("doge", "coin"))
+    pairs.push(make_raw_pair("horse", "stallion"))
+    pairs.push(make_raw_pair("temp", ""))
+    assert raw_mpt_root(pairs).to_hex() == "0x5991bb8c6514148a29db676a14ac506cd2cd5775ace63c30a4fe457715e9ac84"
+
+    // Deleting every inserted key yields EMPTY_TRIE_ROOT.
+    let del_all: Vec<(Vec<u8>, Vec<u8>)> = Vec.new<(Vec<u8>, Vec<u8>)>()
+    del_all.push(make_raw_pair("k1", "v1"))
+    del_all.push(make_raw_pair("k2", "v2"))
+    del_all.push(make_raw_pair("k1", ""))
+    del_all.push(make_raw_pair("k2", ""))
+    assert raw_mpt_root(del_all) == EMPTY_TRIE_ROOT
+}
+
+test "mpt_secure_trie_and_64_entries" {
+    // Official Ethereum TrieTests `trietest_secureTrie.json` "puppy" via `mpt_root`
+    let entries: Vec<MptEntry> = Vec.new<MptEntry>()
+    entries.push(MptEntry { key_nibbles: bytes32_to_nibbles(keccak256("do")), value: str_to_vec("verb") })
+    entries.push(MptEntry { key_nibbles: bytes32_to_nibbles(keccak256("dog")), value: str_to_vec("puppy") })
+    entries.push(MptEntry { key_nibbles: bytes32_to_nibbles(keccak256("doge")), value: str_to_vec("coin") })
+    entries.push(MptEntry { key_nibbles: bytes32_to_nibbles(keccak256("horse")), value: str_to_vec("stallion") })
+    assert mpt_root(entries).to_hex() == "0x29b235a58c3c25ab83010c327d5932bcf05324b7d6b1185e650798034783ca9d"
+
+    // 64 hashed entries inserted in reversed order (exercises deep branches, extensions, and merge sort).
+    let entries64: Vec<MptEntry> = Vec.with_capacity<MptEntry>(64)
+    let i: u64 = 64
+    while i > 0 {
+        i -= 1
+        let k_be: [u8; 4] = [0u8, 0u8, 0u8, i.to_u8()]
+        let v: Vec<u8> = Vec.new<u8>()
+        v.push(i.to_u8())
+        entries64.push(MptEntry {
+            key_nibbles: bytes32_to_nibbles(keccak256(k_be)),
+            value: move v,
+        })
+    }
+    assert mpt_root(entries64).to_hex() == "0xab1e7b539814513de21dd46b3c93c5e068ce11b500ad0383ec6b931fdd5a3edc"
+}
+
+test "mpt_storage_trie_root_vectors" {
+    // Single slot: 0 -> 1
+    let s1: Vec<(blood_u256.U256, blood_u256.U256)> = Vec.new<(blood_u256.U256, blood_u256.U256)>()
+    s1.push((blood_u256.ZERO, blood_u256.ONE))
+    assert storage_trie_root(s1).to_hex() == "0x821e2556a290c86405f8160a2d662042a431ba456b9db265c79bb837c04be5f0"
+
+    // Three slots covering single-byte < 0x80 (1), single-byte == 0x80 (RLP 0x8180), and 8-byte U256.
+    let s3: Vec<(blood_u256.U256, blood_u256.U256)> = Vec.new<(blood_u256.U256, blood_u256.U256)>()
+    s3.push((blood_u256.U256.from_u64(2), blood_u256.U256.from_u64(0x0102_0304_0506_0708u64)))
+    s3.push((blood_u256.ZERO, blood_u256.ONE))
+    s3.push((blood_u256.ONE, blood_u256.U256.from_u64(0x80)))
+    assert storage_trie_root(s3).to_hex() == "0x8f205f9f22e6da3f1801882dee914684e82c85986b7ca1174b3fea1d2d7ce193"
+
+    // Overwrite and zero-deletion semantics in `storage_trie_root`.
+    let s_del: Vec<(blood_u256.U256, blood_u256.U256)> = Vec.new<(blood_u256.U256, blood_u256.U256)>()
+    s_del.push((blood_u256.ZERO, blood_u256.U256.from_u64(999)))
+    s_del.push((blood_u256.ONE, blood_u256.U256.from_u64(42)))
+    s_del.push((blood_u256.ZERO, blood_u256.ONE))
+    s_del.push((blood_u256.ONE, blood_u256.ZERO))
+    assert storage_trie_root(s_del) == storage_trie_root(s1)
+}
+
+test "mpt_world_state_root_and_evm_transact_parity" {
+    // 1. Single EOA account: 0x00..01, nonce=1, balance=1 ETH
+    let ws1: WorldState = WorldState.new()
+    let a1: Address = Address.from_u64(1)
+    ws1.set_account(a1, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 1, [])
+    assert world_state_root(ws1).to_hex() == "0x9c12f277e702a26a12a6dbc78d5ee8a5e1594e9365b0228e9f81a03853754ddd"
+
+    // 2. Multi-account world state: EOA + contract with 3 slots + contract with >64-bit balance & storage
+    let a2: Address = Address.from_u64(0x42)
+    let a2_code: Vec<u8> = hex_decode("600160005500")?
+    ws1.set_account(a2, blood_u256.ZERO, 0, a2_code)
+    ws1.set_storage(a2, blood_u256.ZERO, blood_u256.ONE)
+    ws1.set_storage(a2, blood_u256.ONE, blood_u256.U256.from_u64(0x80))
+    ws1.set_storage(a2, blood_u256.U256.from_u64(2), blood_u256.U256.from_u64(0x0102_0304_0506_0708u64))
+
+    let a3: Address = Address.from_hex("0xdeadbeef0000000000000000000000000000cafe")?
+    let a3_code: Vec<u8> = hex_decode("602a60005260206000f3")?
+    let bal_a3: blood_u256.U256 = blood_u256.U256 { w0: 7, w1: 0, w2: 1, w3: 0 } // 2^128 + 7
+    ws1.set_account(a3, bal_a3, 42, a3_code)
+    ws1.set_storage(a3, blood_u256.U256.from_u64(0xFF), blood_u256.U256.from_u64(0xDEAD_BEEFu64))
+    assert world_state_root(ws1).to_hex() == "0x04600069e42e65a4d37d4a15c0b2449bf698212bb34af7579cd20f58e8460f03"
+
+    // 3. Full EVM transaction execution (Cancun) -> exact post-state MPT root parity!
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    let caller: Address = Address.from_u64(1)
+    let target: Address = Address.from_u64(0x42)
+    let sstore_code: Vec<u8> = hex_decode("602a60005500")? // PUSH1 0x2a PUSH1 0 SSTORE STOP
+    evm.state.set_account(caller, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 0, [])
+    evm.state.set_account(target, blood_u256.ZERO, 0, sstore_code)
+    let tx: TxEnv = TxEnv {
+        origin: caller,
+        caller,
+        to: .Some(target),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 100_000,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 0,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+    }
+    let res: ExecutionResult = evm.transact(move tx)
+    let ok: bool = match res.outcome {
+        .Success { .. } => true
+        _ => false
+    }
+    assert ok
+    assert evm.state.state_root().to_hex() == "0xbb431e32286e93716e47a59eb8a0601cb69955fc87589c7b3a3b3fabecf01a18"
+
+    // 4. EIP-161 empty-account pruning after zero-value transfer on Cancun does not pollute state root.
+    let before_zero_xfer: B256 = evm.state.state_root()
+    let fresh_empty: Address = Address.from_u64(0x7777)
+    let tx_zero: TxEnv = TxEnv {
+        origin: caller,
+        caller,
+        to: .Some(fresh_empty),
+        value: blood_u256.ZERO,
+        data: Vec.new<u8>(),
+        gas_limit: 100_000,
+        gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
+        nonce: 1,
+        access_list: Vec.new<AccessListItem>(),
+        blob_hashes: Vec.new<B256>(),
+    }
+    let res2: ExecutionResult = evm.transact(move tx_zero)
+    let ok2: bool = match res2.outcome {
+        .Success { .. } => true
+        _ => false
+    }
+    assert ok2
+    // `fresh_empty` was pruned by EIP-161, while `caller` nonce incremented to 2 -> matches state without `fresh_empty`!
+    let expected_ws: WorldState = WorldState.new()
+    expected_ws.set_account(caller, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 2, [])
+    expected_ws.set_account(target, blood_u256.ZERO, 0, sstore_code)
+    expected_ws.set_storage(target, blood_u256.ZERO, blood_u256.U256.from_u64(0x2A))
+    assert evm.state.state_root() != before_zero_xfer
+    assert evm.state.state_root() == world_state_root(expected_ws)
+
+    // 5. SELFDESTRUCTed account (and its storage) is excluded from `world_state_root` after `finalize_tx`.
+    let sd_ws: WorldState = WorldState.new()
+    let victim: Address = Address.from_u64(0x9999)
+    sd_ws.set_account(a1, blood_u256.U256.from_u64(1_000_000_000_000_000_000), 1, [])
+    sd_ws.set_account(victim, blood_u256.U256.from_u64(500), 1, [0x00u8])
+    sd_ws.set_storage(victim, blood_u256.ONE, blood_u256.U256.from_u64(77))
+    assert sd_ws.state_root().to_hex() != "0x9c12f277e702a26a12a6dbc78d5ee8a5e1594e9365b0228e9f81a03853754ddd"
+    sd_ws.mark_selfdestruct(victim)
+    sd_ws.finalize_tx(SpecId.Cancun)
+    assert sd_ws.state_root().to_hex() == "0x9c12f277e702a26a12a6dbc78d5ee8a5e1594e9365b0228e9f81a03853754ddd"
+}

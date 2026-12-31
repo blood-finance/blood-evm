@@ -1,0 +1,404 @@
+namespace blood_evm
+
+// Comprehensive EIP-196 (`0x06 ecAdd`, `0x07 ecMul`) and EIP-197 (`0x08 ecPairing`)
+// golden test suite and microbenchmarks for pure-Blood BN254 (`alt_bn128`).
+
+const TEST_BN254_ZERO32: str = "0000000000000000000000000000000000000000000000000000000000000000"
+const TEST_BN254_ONE32: str = "0000000000000000000000000000000000000000000000000000000000000001"
+const TEST_BN254_INF_G1: str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+const TEST_BN254_INF_G2: str = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+const TEST_BN254_P_HEX: str = "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47"
+const TEST_BN254_R_MINUS_1_HEX: str = "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000"
+const TEST_BN254_R_HEX: str = "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"
+const TEST_BN254_R_PLUS_1_HEX: str = "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000002"
+const TEST_BN254_TWO_R_HEX: str = "60c89ce5c263405370a08b6d0302b0ba5067d090f372e12287c3eb27e0000002"
+const TEST_BN254_TWO_R_PLUS_3_HEX: str = "60c89ce5c263405370a08b6d0302b0ba5067d090f372e12287c3eb27e0000005"
+const TEST_BN254_MAX_U256_HEX: str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+
+const TEST_BN254_G1: str = "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002"
+const TEST_BN254_NEG_G1: str = "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45"
+const TEST_BN254_2G1: str = "030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd315ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4"
+const TEST_BN254_NEG_2G1: str = "030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd31a76dae6d3272396d0cbe61fced2bc532edac647851e3ac53ce1cc9c7e645a83"
+const TEST_BN254_3G1: str = "0769bf9ac56bea3ff40232bcb1b6bd159315d84715b8e679f2d355961915abf02ab799bee0489429554fdb7c8d086475319e63b40b9c5b57cdf1ff3dd9fe2261"
+const TEST_BN254_5G1: str = "17c139df0efee0f766bc0204762b774362e4ded88953a39ce849a8a7fa163fa901e0559bacb160664764a357af8a9fe70baa9258e0b959273ffc5718c6d4cc7c"
+const TEST_BN254_7G1: str = "17072b2ed3bb8d759a5325f477629386cb6fc6ecb801bd76983a6b86abffe078168ada6cd130dd52017bb54bfa19377aadfe3bf05d18f41b77809f7f60d4af9e"
+const TEST_BN254_NEG_7G1: str = "17072b2ed3bb8d759a5325f477629386cb6fc6ecb801bd76983a6b86abffe07819d974061000c2d7b6d4906a876820e2e9832ea10b58d671c49fec9777a84da9"
+const TEST_BN254_11G1: str = "2a14705537b009189da8808651eecdb82482477fe92ac12ca8b71f80fc3d49ef2df7ee7f243ea8b38e1ddf14029258877a618c779fd4717db6177e19ea67ec38"
+const TEST_BN254_NEG_41G1: str = "235658752a7ef475c544c746269813ac4192b73534cc667df0cfa5b4a76589b32f5d89c5641191cfc4459ce5d30fc52465e196b42cc4a6a96889d7a6fc66902f"
+const TEST_BN254_91G1: str = "17aeccdfcef327e99215d4756aa6b3cdd436b63760daacfb71f6ba6f07f56d7811a4860843a7a505c83f6f3469d706c2e181ff3ad6f8ff2f3f54f1f6017855d7"
+const TEST_BN254_NEG_91G1: str = "17aeccdfcef327e99215d4756aa6b3cdd436b63760daacfb71f6ba6f07f56d781ebfc86a9d89fb23f010d68217aa519ab5ff6b569178cb5dfccb9a20d704a770"
+const TEST_BN254_MAX_U256_G1: str = "2f588cffe99db877a4434b598ab28f81e0522910ea52b45f0adaa772b2d5d35212f42fa8fd34fb1b33d8c6a718b6590198389b26fc9d8808d971f8b009777a97"
+
+// Official EIP-197 G2 generator and multiples in wire order `(x_im || x_re || y_im || y_re)`.
+const TEST_BN254_G2: str = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa"
+const TEST_BN254_NEG_G2: str = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed275dc4a288d1afb3cbb1ac09187524c7db36395df7be3b99e673b13a075a65ec1d9befcd05a5323e6da4d435f3b617cdb3af83285c2df711ef39c01571827f9d"
+const TEST_BN254_2G2: str = "203e205db4f19b37b60121b83a7333706db86431c6d835849957ed8c3928ad7927dc7234fd11d3e8c36c59277c3e6f149d5cd3cfa9a62aee49f8130962b4b3b9195e8aa5b7827463722b8c153931579d3505566b4edf48d498e185f0509de15204bb53b8977e5f92a0bc372742c4830944a59b4fe6b1c0466e2a6dad122b5d2e"
+const TEST_BN254_3G2: str = "1014772f57bb9742735191cd5dcfe4ebbc04156b6878a0a7c9824f32ffb66e8506064e784db10e9051e52826e192715e8d7e478cb09a5e0012defa0694fbc7f5021e2335f3354bb7922ffcc2f38d3323dd9453ac49b55441452aeaca147711b2058e1d5681b5b9e0074b0f9c8d2c68a069b920d74521e79765036d57666c5597"
+const TEST_BN254_NEG_5G2: str = "0a09ccf561b55fd99d1c1208dee1162457b57ac5af3759d50671e510e428b2a12e539c423b302d13f4e5773c603948eaf5db5df8ae8a9a9113708390a06410d816aceb21a80cf8f2d36188a908b83c41d5ab129284508a356a0c7815bb8035e400d6aed828fa78623e2059b044c9a177ac5e6644991e6fb89ed9b881dd0d9151"
+const TEST_BN254_7G2: str = "2903ba015a9abde26a5d081e84551e63be0fd4516e46ee6d593edeba46362455224bdc5d4327fcf8ed702e01de1c2f1657a253ba75e32a89c390142aaa28b30803c8b7cda6b2dedb7aeeaf5fda464ad17036bea1c4e6f7adbaed1ebe0335e0d81d92fff52a265017eeccb372e37d7a7bd431800eca28dfd82e21e8054114233f"
+const TEST_BN254_13G2: str = "009edaf0698a8c56f51139588acc094cee3c37d427bb6d2eab830aae529097d123ad66f3a7cca9dc75049635faebd124316244b91de5fb2764cd151572a905f72700e8a29b7bb45f3022a18a07bdc66d0254559e17cce64e3b4ad21578fcf4101ad4f87d3b4375a39988ac099b042b1e7c0c715678e4c2bea8905f607cf950f8"
+const TEST_BN254_19G2: str = "25407be35f18c6594174374841311466c0e66ff003762448c06bca4fa5e9c54e15cbba9ab73bc73d0ba4ad132a15cb0c73107a9c19b040c4c73d89f6bf75404d1edef86c1a42fa85ab6ae8d268a7e9b46890b2130dd83b91c86c504cf1f93fbf2c750c045112e4ab07f18b12475309cebdcb726bda1ca9948bacd498a28cf411"
+
+const TEST_BN254_OFF_CURVE_G1: str = "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000003"
+const TEST_BN254_OFF_CURVE_G2: str = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7dab"
+const TEST_BN254_S7: str = "0000000000000000000000000000000000000000000000000000000000000007"
+
+// Valid point ON twist curve `E'(F_{p^2}): y^2 = x^3 + 3/(9+u)` that is NOT in the prime-order `r` subgroup!
+const TEST_BN254_G2_OFF_SUBGROUP: str = "000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000022b76c179599bb92a963dac85546a005a777f7c13f6a7b75d5918b6b5808f5fde101f7278419308b95099eca02dcee0c5381f4d26d1d62313f057167f064101ce"
+const TEST_BN254_G2_PURE_COFACTOR: str = "0df07790e16e5e7aa7001ab738c21f9084bf5c693085e47f942fa0aad2a8320726ef37aea86e322b6c5d69c5e85fa82af327f489db750f2b017bf7592324f2441ce612c9d3ff4338c62b348c64d533e732615683faea8e6e9ce648f03b04ffc21e573608f009c378624806e5ce79142df1652823838b3ffd58fb15f9444d8157"
+const TEST_BN254_G2_MIXED_COFACTOR: str = "1ad48d656d9fb2788490858352444c8708914f8422bd815516d73d7b18ba32432c374b3d173e8ed0543c2f4dcfd3082c85e34a1cbee99cc29d14b27d6e3dff9509e62a3670cd38d4cd99d32892eda989cd66510864631a42b4e5f160a0c460ca0a00e21ec3ea5e341e454370d9ee21811dc81d90cb630c41a9ab63cd4f4a9bb6"
+const TEST_BN254_G2_SWAPPED_ORDER: str = "1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c212c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b"
+
+const TEST_BN254_BIG_A_G1: str = "077e9b97b17b72187d96a4272d7207b4997d34490be44045662de22ff06a49801092104f8c21da3193a6208ba7dd4c1dbff3d808566185c9a50a716b9b4aa81e"
+const TEST_BN254_BIG_B_G2: str = "186cd8b5e230323978f24f447f39703421cea0ada7bcf91d70295c2de69a238d2a6c43a77c153c71165996a2ae5ddf34f1a61db89312615e03da569214e0aae90c651c2fdb61684d56d0a8101a2c32448226397591cae3805f4a2604efd79875302335ab5beea876b5f868cbcab7872583054a6dc5653fc45299bdff262032c6"
+const TEST_BN254_BIG_NEG_AB_G1: str = "230a93240cba1742eee2d6ca12a8e2b8863fb41d18904c50eeddc1df2ca5234d28beb434f3ea28ba152083fd7014d6bb10774cb95023172e3e5e542c491bfe71"
+
+priv fn bn254_concat_hex(parts: [str]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0..parts.len() {
+        let chunk: Vec<u8> = hex_decode(parts[i]) ?? Vec.new<u8>()
+        out.push_bytes(chunk)
+    }
+    out
+}
+
+// =============================================================================
+// 1. Gas Constants & Field Arithmetic Verification
+// =============================================================================
+
+test "bn254_gas_constants" {
+    assert BN254_ECADD_GAS_CANCUN == 150
+    assert BN254_ECADD_GAS_BYZANTIUM == 500
+    assert BN254_ECMUL_GAS_CANCUN == 6000
+    assert BN254_ECMUL_GAS_BYZANTIUM == 40000
+    assert BN254_PAIRING_BASE_GAS_CANCUN == 45000
+    assert BN254_PAIRING_PER_PAIR_GAS_CANCUN == 34000
+    assert BN254_PAIRING_BASE_GAS_BYZANTIUM == 100000
+    assert BN254_PAIRING_PER_PAIR_GAS_BYZANTIUM == 80000
+}
+
+test "bn254_fp_montgomery_arithmetic" {
+    let one: Bn254Fp = BN254_FP_ONE
+    let std_one: Bn254Fp = bn254_fp_from_mont(one)
+    assert std_one.w0 == 1 && std_one.w1 == 0 && std_one.w2 == 0 && std_one.w3 == 0
+
+    let pm1_std: Bn254Fp = Bn254Fp {
+        w0: BN254_P0 - 1,
+        w1: BN254_P1,
+        w2: BN254_P2,
+        w3: BN254_P3,
+    }
+    let pm1: Bn254Fp = bn254_fp_to_mont(pm1_std)
+    assert bn254_fp_add(pm1, one) == BN254_FP_ZERO
+    assert bn254_fp_sqr(pm1) == one
+    assert bn254_fp_mul(pm1, pm1) == one
+    assert bn254_fp_inv(pm1) == pm1
+
+    let three: Bn254Fp = BN254_FP_THREE
+    let inv3: Bn254Fp = bn254_fp_inv(three)
+    assert bn254_fp_mul(three, inv3) == one
+    assert bn254_fp_sqr(three) == bn254_fp_mul(three, three)
+}
+
+// =============================================================================
+// 2. EIP-196 ecAdd (0x06) Golden Vectors & Edge Cases
+// =============================================================================
+
+test "bn254_ecadd_golden_vectors" {
+    // Empty input -> (0, 0)
+    let out_empty: Vec<u8> = bn254_ecadd([]) ?? Vec.new<u8>()
+    assert hex_encode(out_empty) == TEST_BN254_INF_G1
+
+    // O + O = O
+    let in_oo: Vec<u8> = bn254_concat_hex([TEST_BN254_INF_G1, TEST_BN254_INF_G1])
+    let out_oo: Vec<u8> = bn254_ecadd(in_oo) ?? Vec.new<u8>()
+    assert hex_encode(out_oo) == TEST_BN254_INF_G1
+
+    // G1 + O = G1 and O + G1 = G1
+    let in_go: Vec<u8> = bn254_concat_hex([TEST_BN254_G1, TEST_BN254_INF_G1])
+    assert hex_encode(bn254_ecadd(in_go) ?? Vec.new<u8>()) == TEST_BN254_G1
+
+    let in_og: Vec<u8> = bn254_concat_hex([TEST_BN254_INF_G1, TEST_BN254_G1])
+    assert hex_encode(bn254_ecadd(in_og) ?? Vec.new<u8>()) == TEST_BN254_G1
+
+    // Short input (only G1, right zero-padded to 128 bytes -> G1 + O = G1)
+    let in_short: Vec<u8> = hex_decode(TEST_BN254_G1)?
+    assert hex_encode(bn254_ecadd(in_short) ?? Vec.new<u8>()) == TEST_BN254_G1
+
+    // G1 + G1 = 2*G1 (official EIP-196 doubling vector)
+    let in_2g: Vec<u8> = bn254_concat_hex([TEST_BN254_G1, TEST_BN254_G1])
+    assert hex_encode(bn254_ecadd(in_2g) ?? Vec.new<u8>()) == TEST_BN254_2G1
+
+    // Overlong input (> 128 bytes trailing garbage ignored per EIP-196)
+    let in_over: Vec<u8> = bn254_concat_hex([TEST_BN254_G1, TEST_BN254_G1, "deadbeefcafebabe"])
+    assert hex_encode(bn254_ecadd(in_over) ?? Vec.new<u8>()) == TEST_BN254_2G1
+
+    // 2*G1 + G1 = 3*G1
+    let in_3g: Vec<u8> = bn254_concat_hex([TEST_BN254_2G1, TEST_BN254_G1])
+    assert hex_encode(bn254_ecadd(in_3g) ?? Vec.new<u8>()) == TEST_BN254_3G1
+
+    // G1 + (-G1) = O
+    let in_inv: Vec<u8> = bn254_concat_hex([TEST_BN254_G1, TEST_BN254_NEG_G1])
+    assert hex_encode(bn254_ecadd(in_inv) ?? Vec.new<u8>()) == TEST_BN254_INF_G1
+
+    // 7*G1 + (-7*G1) = O
+    let in_inv7: Vec<u8> = bn254_concat_hex([TEST_BN254_7G1, TEST_BN254_NEG_7G1])
+    assert hex_encode(bn254_ecadd(in_inv7) ?? Vec.new<u8>()) == TEST_BN254_INF_G1
+}
+
+test "bn254_ecadd_rejects_invalid_points" {
+    // Off-curve point (1, 3): 3^2 = 9 != 1^3 + 3 = 4
+    assert bn254_ecadd(bn254_concat_hex([TEST_BN254_OFF_CURVE_G1, TEST_BN254_INF_G1])) is .None
+    assert bn254_ecadd(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_OFF_CURVE_G1])) is .None
+
+    // x == p (>= p rejected)
+    let x_eq_p: str = "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd470000000000000000000000000000000000000000000000000000000000000002"
+    assert bn254_ecadd(bn254_concat_hex([x_eq_p, TEST_BN254_INF_G1])) is .None
+
+    // y == p (>= p rejected)
+    let y_eq_p: str = "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47"
+    assert bn254_ecadd(bn254_concat_hex([TEST_BN254_INF_G1, y_eq_p])) is .None
+
+    // (0, 2) is not infinity and 2^2 = 4 != 3
+    let zero_two: str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002"
+    assert bn254_ecadd(bn254_concat_hex([zero_two, TEST_BN254_INF_G1])) is .None
+}
+
+// =============================================================================
+// 3. EIP-196 ecMul (0x07) Golden Vectors & Edge Cases
+// =============================================================================
+
+test "bn254_ecmul_golden_vectors" {
+    // 0 * G1 = O
+    let in_0: Vec<u8> = bn254_concat_hex([TEST_BN254_G1, TEST_BN254_ZERO32])
+    assert hex_encode(bn254_ecmul(in_0) ?? Vec.new<u8>()) == TEST_BN254_INF_G1
+
+    // 7 * O = O
+    assert hex_encode(bn254_ecmul(bn254_concat_hex([TEST_BN254_INF_G1, TEST_BN254_S7])) ?? Vec.new<u8>()) == TEST_BN254_INF_G1
+
+    // 1 * G1 = G1
+    assert hex_encode(bn254_ecmul(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_ONE32])) ?? Vec.new<u8>()) == TEST_BN254_G1
+
+    // 2 * G1, 3 * G1, 7 * G1, 91 * G1
+    let s2: str = "0000000000000000000000000000000000000000000000000000000000000002"
+    let s3: str = "0000000000000000000000000000000000000000000000000000000000000003"
+    let s91: str = "000000000000000000000000000000000000000000000000000000000000005b"
+    assert hex_encode(bn254_ecmul(bn254_concat_hex([TEST_BN254_G1, s2])) ?? Vec.new<u8>()) == TEST_BN254_2G1
+    assert hex_encode(bn254_ecmul(bn254_concat_hex([TEST_BN254_G1, s3])) ?? Vec.new<u8>()) == TEST_BN254_3G1
+    assert hex_encode(bn254_ecmul(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_S7])) ?? Vec.new<u8>()) == TEST_BN254_7G1
+    assert hex_encode(bn254_ecmul(bn254_concat_hex([TEST_BN254_G1, s91])) ?? Vec.new<u8>()) == TEST_BN254_91G1
+
+    // (r - 1) * G1 = -G1, r * G1 = O, (r + 1) * G1 = G1, 2*r * G1 = O, (2*r + 3) * G1 = 3*G1
+    assert hex_encode(bn254_ecmul(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_R_MINUS_1_HEX])) ?? Vec.new<u8>()) == TEST_BN254_NEG_G1
+    assert hex_encode(bn254_ecmul(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_R_HEX])) ?? Vec.new<u8>()) == TEST_BN254_INF_G1
+    assert hex_encode(bn254_ecmul(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_R_PLUS_1_HEX])) ?? Vec.new<u8>()) == TEST_BN254_G1
+    assert hex_encode(bn254_ecmul(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_TWO_R_HEX])) ?? Vec.new<u8>()) == TEST_BN254_INF_G1
+    assert hex_encode(bn254_ecmul(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_TWO_R_PLUS_3_HEX])) ?? Vec.new<u8>()) == TEST_BN254_3G1
+
+    // (2^256 - 1) * G1 (maximum 256-bit scalar)
+    assert hex_encode(bn254_ecmul(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_MAX_U256_HEX])) ?? Vec.new<u8>()) == TEST_BN254_MAX_U256_G1
+
+    // Truncated input (64B G1 only -> scalar right-padded with 0 -> O)
+    assert hex_encode(bn254_ecmul(hex_decode(TEST_BN254_G1)?) ?? Vec.new<u8>()) == TEST_BN254_INF_G1
+
+    // Empty input -> (0, 0) * 0 = O
+    assert hex_encode(bn254_ecmul([]) ?? Vec.new<u8>()) == TEST_BN254_INF_G1
+}
+
+test "bn254_ecmul_rejects_invalid_points" {
+    // Must reject invalid point EVEN when scalar is 0!
+    assert bn254_ecmul(bn254_concat_hex([TEST_BN254_OFF_CURVE_G1, TEST_BN254_ZERO32])) is .None
+    assert bn254_ecmul(bn254_concat_hex([TEST_BN254_OFF_CURVE_G1, TEST_BN254_ONE32])) is .None
+
+    // Coordinate == p rejected even with scalar 0
+    let x_eq_p: str = "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd470000000000000000000000000000000000000000000000000000000000000002"
+    assert bn254_ecmul(bn254_concat_hex([x_eq_p, TEST_BN254_ZERO32])) is .None
+}
+
+// =============================================================================
+// 4. EIP-197 ecPairing (0x08) Golden Vectors, Bilinearity & Subgroup Security
+// =============================================================================
+
+test "bn254_ecpairing_empty_and_infinity" {
+    // Official `pairing_check_empty`: empty input -> 1
+    assert hex_encode(bn254_ecpairing([]) ?? Vec.new<u8>()) == TEST_BN254_ONE32
+
+    // Official `ecpairing_one_point_with_g2_point_at_infinity`: (G1, O_G2) -> 1
+    let g1_inf2: Vec<u8> = bn254_concat_hex([TEST_BN254_G1, TEST_BN254_INF_G2])
+    assert hex_encode(bn254_ecpairing(g1_inf2) ?? Vec.new<u8>()) == TEST_BN254_ONE32
+
+    // (O_G1, G2) -> 1
+    let inf1_g2: Vec<u8> = bn254_concat_hex([TEST_BN254_INF_G1, TEST_BN254_G2])
+    assert hex_encode(bn254_ecpairing(inf1_g2) ?? Vec.new<u8>()) == TEST_BN254_ONE32
+
+    // (O_G1, O_G2) -> 1
+    let inf_both: Vec<u8> = bn254_concat_hex([TEST_BN254_INF_G1, TEST_BN254_INF_G2])
+    assert hex_encode(bn254_ecpairing(inf_both) ?? Vec.new<u8>()) == TEST_BN254_ONE32
+}
+
+test "bn254_ecpairing_single_and_bilinearity" {
+    // Single non-degenerate pair: e(G1, G2) != 1 -> 0
+    let single: Vec<u8> = bn254_concat_hex([TEST_BN254_G1, TEST_BN254_G2])
+    assert hex_encode(bn254_ecpairing(single) ?? Vec.new<u8>()) == TEST_BN254_ZERO32
+
+    // Official `pairing_check_valid_two_pairs`: e(G1, 2*G2) * e(-2*G1, G2) == 1 -> 1
+    let two_valid: Vec<u8> = bn254_concat_hex([
+        TEST_BN254_G1, TEST_BN254_2G2,
+        TEST_BN254_NEG_2G1, TEST_BN254_G2,
+    ])
+    assert hex_encode(bn254_ecpairing(two_valid) ?? Vec.new<u8>()) == TEST_BN254_ONE32
+
+    // Bilinearity: e(7*G1, 13*G2) * e(-91*G1, G2) == 1 -> 1
+    let bilin_ok: Vec<u8> = bn254_concat_hex([
+        TEST_BN254_7G1, TEST_BN254_13G2,
+        TEST_BN254_NEG_91G1, TEST_BN254_G2,
+    ])
+    assert hex_encode(bn254_ecpairing(bilin_ok) ?? Vec.new<u8>()) == TEST_BN254_ONE32
+
+    // Non-unity bilinearity check: e(7*G1, 13*G2) * e(91*G1, G2) != 1 -> 0
+    let bilin_bad: Vec<u8> = bn254_concat_hex([
+        TEST_BN254_7G1, TEST_BN254_13G2,
+        TEST_BN254_91G1, TEST_BN254_G2,
+    ])
+    assert hex_encode(bn254_ecpairing(bilin_bad) ?? Vec.new<u8>()) == TEST_BN254_ZERO32
+
+    // G2 negation: e(G1, G2) * e(G1, -G2) == 1 -> 1
+    let g2_neg_pair: Vec<u8> = bn254_concat_hex([
+        TEST_BN254_G1, TEST_BN254_G2,
+        TEST_BN254_G1, TEST_BN254_NEG_G2,
+    ])
+    assert hex_encode(bn254_ecpairing(g2_neg_pair) ?? Vec.new<u8>()) == TEST_BN254_ONE32
+
+    // Full 254-bit scalar bilinearity: e(a*G1, b*G2) * e(-(a*b mod r)*G1, G2) == 1 -> 1
+    let big_bilin: Vec<u8> = bn254_concat_hex([
+        TEST_BN254_BIG_A_G1, TEST_BN254_BIG_B_G2,
+        TEST_BN254_BIG_NEG_AB_G1, TEST_BN254_G2,
+    ])
+    assert hex_encode(bn254_ecpairing(big_bilin) ?? Vec.new<u8>()) == TEST_BN254_ONE32
+
+    // Duplicate pairs: e(G1, G2)^2 != 1 -> 0, and e(G1, G2)^2 * e(-2*G1, G2) == 1 -> 1
+    let dup_bad: Vec<u8> = bn254_concat_hex([
+        TEST_BN254_G1, TEST_BN254_G2,
+        TEST_BN254_G1, TEST_BN254_G2,
+    ])
+    assert hex_encode(bn254_ecpairing(dup_bad) ?? Vec.new<u8>()) == TEST_BN254_ZERO32
+    let dup_ok: Vec<u8> = bn254_concat_hex([
+        TEST_BN254_G1, TEST_BN254_G2,
+        TEST_BN254_G1, TEST_BN254_G2,
+        TEST_BN254_NEG_2G1, TEST_BN254_G2,
+    ])
+    assert hex_encode(bn254_ecpairing(dup_ok) ?? Vec.new<u8>()) == TEST_BN254_ONE32
+}
+
+test "bn254_ecpairing_multipair_and_mixed_infinity" {
+    // 3 pairs: e(2*G1, 3*G2) * e(5*G1, 7*G2) * e(-41*G1, G2) == 1 (6 + 35 - 41 = 0)
+    let three_pairs: Vec<u8> = bn254_concat_hex([
+        TEST_BN254_2G1, TEST_BN254_3G2,
+        TEST_BN254_5G1, TEST_BN254_7G2,
+        TEST_BN254_NEG_41G1, TEST_BN254_G2,
+    ])
+    assert hex_encode(bn254_ecpairing(three_pairs) ?? Vec.new<u8>()) == TEST_BN254_ONE32
+
+    // 4 pairs: e(11*G1, 13*G2) * e(-7*G1, 19*G2) * e(3*G1, -5*G2) * e(5*G1, G2) == 1 (143 - 133 - 15 + 5 = 0)
+    let four_pairs: Vec<u8> = bn254_concat_hex([
+        TEST_BN254_11G1, TEST_BN254_13G2,
+        TEST_BN254_NEG_7G1, TEST_BN254_19G2,
+        TEST_BN254_3G1, TEST_BN254_NEG_5G2,
+        TEST_BN254_5G1, TEST_BN254_G2,
+    ])
+    assert hex_encode(bn254_ecpairing(four_pairs) ?? Vec.new<u8>()) == TEST_BN254_ONE32
+
+    // Mixed valid pairs + infinity pairs -> 1
+    let mixed: Vec<u8> = bn254_concat_hex([
+        TEST_BN254_INF_G1, TEST_BN254_G2,
+        TEST_BN254_G1, TEST_BN254_2G2,
+        TEST_BN254_G1, TEST_BN254_INF_G2,
+        TEST_BN254_NEG_2G1, TEST_BN254_G2,
+    ])
+    assert hex_encode(bn254_ecpairing(mixed) ?? Vec.new<u8>()) == TEST_BN254_ONE32
+}
+
+test "bn254_ecpairing_rejects_invalid_and_off_subgroup" {
+    // Invalid lengths (not a multiple of 192)
+    assert bn254_ecpairing(Vec.filled<u8>(1, 0u8)) is .None
+    assert bn254_ecpairing(Vec.filled<u8>(191, 0u8)) is .None
+    assert bn254_ecpairing(Vec.filled<u8>(193, 0u8)) is .None
+    assert bn254_ecpairing(Vec.filled<u8>(383, 0u8)) is .None
+
+    // Off-curve G1 (even when G2 is infinity -> MUST still reject!)
+    assert bn254_ecpairing(bn254_concat_hex([TEST_BN254_OFF_CURVE_G1, TEST_BN254_G2])) is .None
+    assert bn254_ecpairing(bn254_concat_hex([TEST_BN254_OFF_CURVE_G1, TEST_BN254_INF_G2])) is .None
+
+    // Off-curve G2 (perturbed y_re by +1, even when G1 is infinity -> MUST still reject!)
+    assert bn254_ecpairing(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_OFF_CURVE_G2])) is .None
+    assert bn254_ecpairing(bn254_concat_hex([TEST_BN254_INF_G1, TEST_BN254_OFF_CURVE_G2])) is .None
+
+    // Out-of-field G2 coordinate (x_im == p)
+    let g2_ge_p: str = "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd471800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa"
+    assert bn254_ecpairing(bn254_concat_hex([TEST_BN254_G1, g2_ge_p])) is .None
+
+    // CRITICAL EIP-197 SECURITY TESTS: G2 points ON twist curve E'(F_{p^2}) NOT in prime-order r subgroup!
+    // Must reject generic off-subgroup point, pure cofactor point ([r]Q), and mixed (G2 + cofactor) point,
+    // BOTH when paired with G1 AND when paired with O_G1!
+    assert bn254_ecpairing(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_G2_OFF_SUBGROUP])) is .None
+    assert bn254_ecpairing(bn254_concat_hex([TEST_BN254_INF_G1, TEST_BN254_G2_OFF_SUBGROUP])) is .None
+    assert bn254_ecpairing(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_G2_PURE_COFACTOR])) is .None
+    assert bn254_ecpairing(bn254_concat_hex([TEST_BN254_INF_G1, TEST_BN254_G2_PURE_COFACTOR])) is .None
+    assert bn254_ecpairing(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_G2_MIXED_COFACTOR])) is .None
+    assert bn254_ecpairing(bn254_concat_hex([TEST_BN254_INF_G1, TEST_BN254_G2_MIXED_COFACTOR])) is .None
+
+    // Swapped EIP-197 wire order `(x_re, x_im, y_re, y_im)` must be rejected
+    assert bn254_ecpairing(bn254_concat_hex([TEST_BN254_G1, TEST_BN254_G2_SWAPPED_ORDER])) is .None
+}
+
+// =============================================================================
+// 5. Microbenchmarks (`blood bench -k bn254`)
+// =============================================================================
+
+/// Benchmarks BN254 `ecAdd` (`0x06`).
+pub fn bench_bn254_ecadd(mut b: std.perf.Bencher) -> u64 {
+    let input: Vec<u8> = bn254_concat_hex([TEST_BN254_7G1, TEST_BN254_11G1])
+    let acc: u64 = 0
+    while b.step() {
+        let out: Vec<u8> = bn254_ecadd(input) ?? Vec.new<u8>()
+        acc = acc.wrapping_add(out[63].to_u64())
+    }
+    acc.black_box()
+}
+
+/// Benchmarks BN254 `ecMul` (`0x07`, full 254-bit scalar `r - 1`).
+pub fn bench_bn254_ecmul(mut b: std.perf.Bencher) -> u64 {
+    let input: Vec<u8> = bn254_concat_hex([TEST_BN254_G1, TEST_BN254_MAX_U256_HEX])
+    let acc: u64 = 0
+    while b.step() {
+        let out: Vec<u8> = bn254_ecmul(input) ?? Vec.new<u8>()
+        acc = acc.wrapping_add(out[63].to_u64())
+    }
+    acc.black_box()
+}
+
+/// Benchmarks BN254 `ecPairing` (`0x08`, 1 pair).
+pub fn bench_bn254_ecpairing_1pair(mut b: std.perf.Bencher) -> u64 {
+    let input: Vec<u8> = bn254_concat_hex([TEST_BN254_G1, TEST_BN254_G2])
+    let acc: u64 = 0
+    while b.step() {
+        let out: Vec<u8> = bn254_ecpairing(input) ?? Vec.new<u8>()
+        acc = acc.wrapping_add(out[31].to_u64())
+    }
+    acc.black_box()
+}
+
+/// Benchmarks BN254 `ecPairing` (`0x08`, 2-pair bilinearity check).
+pub fn bench_bn254_ecpairing_2pairs(mut b: std.perf.Bencher) -> u64 {
+    let input: Vec<u8> = bn254_concat_hex([
+        TEST_BN254_7G1, TEST_BN254_13G2,
+        TEST_BN254_NEG_91G1, TEST_BN254_G2,
+    ])
+    let acc: u64 = 0
+    while b.step() {
+        let out: Vec<u8> = bn254_ecpairing(input) ?? Vec.new<u8>()
+        acc = acc.wrapping_add(out[31].to_u64())
+    }
+    acc.black_box()
+}

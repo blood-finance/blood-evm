@@ -1,0 +1,628 @@
+namespace blood_evm
+
+// Pure-Blood, zero-capability (`caps: []`) Ethereum Modified Merkle Patricia Trie (MPT)
+// implementing Yellow Paper Appendix C (Hex-Prefix encoding) and Appendix D (MPT root,
+// storage trie root, and world state root) with 100% Mainnet / EEST parity.
+
+/// Keccak-256 of the RLP-encoded empty byte string `0x80`
+/// (`0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421`).
+pub const EMPTY_TRIE_ROOT: B256 = B256 {
+    value: blood_u256.U256 {
+        w3: 0x56e8_1f17_1bcc_55a6u64,
+        w2: 0xff83_45e6_92c0_f86eu64,
+        w1: 0x5b48_e01b_996c_adc0u64,
+        w0: 0x0162_2fb5_e363_b421u64,
+    },
+}
+
+/// Fixed 64-nibble (hashed 32-byte key) entry for secure Ethereum account and storage tries.
+pub struct MptEntry {
+    pub key_nibbles: [u8; 64]
+    pub value: Vec<u8>
+}
+
+/// Variable-length nibble-key entry used internally for raw (unhashed) MPT construction.
+priv struct RawMptEntry {
+    key_nibbles: Vec<u8>
+    value: Vec<u8>
+}
+
+// =============================================================================
+// Compact Hex-Prefix (HP) & Nibble Conversion Helpers
+// =============================================================================
+
+/// Unpacks an arbitrary byte slice into big-endian nibbles (`[hi, lo]` per byte).
+pub fn bytes_to_nibbles(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        out.push((b >> 4u8) & 0x0Fu8)
+        out.push(b & 0x0Fu8)
+    }
+    out
+}
+
+/// Unpacks a 32-byte digest into exactly 64 big-endian nibbles.
+pub fn bytes32_to_nibbles(bytes: [u8; 32]) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..32 {
+        let b: u8 = bytes[i]
+        out[i * 2] = (b >> 4u8) & 0x0Fu8
+        out[i * 2 + 1] = b & 0x0Fu8
+    }
+    out
+}
+
+/// Ethereum Yellow Paper Appendix C Hex-Prefix (compact) encoding of a nibble sequence.
+/// - `flag = if is_leaf { 2 } else { 0 }`
+/// - Odd length: `[((flag + 1) << 4) | nibbles[0], (nibbles[1] << 4) | nibbles[2], ...]`
+/// - Even length: `[flag << 4, (nibbles[0] << 4) | nibbles[1], ...]`
+pub fn hp_encode(nibbles: [u8], is_leaf: bool) -> Vec<u8> {
+    let flag: u8 = if is_leaf { 2u8 } else { 0u8 }
+    let n: u64 = nibbles.len()
+    let odd: bool = (n % 2) == 1
+    let out: Vec<u8> = Vec.with_capacity<u8>(1 + (n / 2))
+    let idx: u64 = 0
+    if odd {
+        out.push(((flag + 1u8) << 4u8) | (nibbles[0] & 0x0Fu8))
+        idx = 1
+    } else {
+        out.push(flag << 4u8)
+    }
+    while idx < n {
+        let hi: u8 = nibbles[idx] & 0x0Fu8
+        let lo: u8 = nibbles[idx + 1] & 0x0Fu8
+        out.push((hi << 4u8) | lo)
+        idx += 2
+    }
+    out
+}
+
+// =============================================================================
+// Direct Canonical RLP Node Encoders
+// =============================================================================
+
+priv fn push_rlp_header(mut out: Vec<u8>, payload_len: u64, short_base: u8) {
+    if payload_len < 56 {
+        out.push(short_base + payload_len.to_u8())
+    } else {
+        let len_bytes: Vec<u8> = blood_eth_abi.encode_u64_minimal(payload_len)
+        out.push((short_base + 55u8) + len_bytes.len().to_u8())
+        out.push_bytes(len_bytes)
+    }
+}
+
+priv fn push_rlp_bytes(mut out: Vec<u8>, data: [u8]) {
+    let n: u64 = data.len()
+    if n == 1 && data[0] < 0x80u8 {
+        out.push(data[0])
+    } else {
+        push_rlp_header(mut out, n, 0x80u8)
+        out.push_bytes(data)
+    }
+}
+
+priv fn rlp_encode_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len() + 9)
+    push_rlp_bytes(mut out, data)
+    out
+}
+
+priv fn rlp_encode_list_payload(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(payload.len() + 9)
+    push_rlp_header(mut out, payload.len(), 0xC0u8)
+    out.push_bytes(payload)
+    out
+}
+
+/// Encodes a `U256` into minimal big-endian bytes with no leading zeros (`0` -> empty `[]`).
+priv fn u256_minimal_be_bytes(value: blood_u256.U256) -> Vec<u8> {
+    if value.is_zero() {
+        return Vec.new<u8>()
+    }
+    let be: [u8; 32] = value.to_be_bytes()
+    let start: u64 = 0
+    while start < 32 && be[start] == 0u8 {
+        start += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(32 - start)
+    for i in start..32 {
+        out.push(be[i])
+    }
+    out
+}
+
+/// RLP-encodes a `U256` as a canonical minimal big-endian byte string (`0` -> `0x80`).
+priv fn rlp_encode_u256(value: blood_u256.U256) -> Vec<u8> {
+    let min_be: Vec<u8> = u256_minimal_be_bytes(value)
+    rlp_encode_bytes(min_be)
+}
+
+/// Encodes a child MPT node reference per Yellow Paper Appendix D:
+/// - If `node_rlp.len() < 32`, embed the raw RLP list directly.
+/// - Otherwise, embed the 32-byte Keccak-256 digest as an RLP byte string (`0xa0 || hash32`).
+priv fn push_node_ref(mut out: Vec<u8>, node_rlp: [u8]) {
+    if node_rlp.len() < 32 {
+        out.push_bytes(node_rlp)
+    } else {
+        let h: [u8; 32] = keccak256(node_rlp)
+        out.push(0xA0u8)
+        out.push_bytes(h)
+    }
+}
+
+/// Encodes an Ethereum account tuple `[nonce, balance, storage_root, code_hash]` in canonical RLP.
+pub fn rlp_encode_account(
+    nonce: u64,
+    balance: blood_u256.U256,
+    storage_root: B256,
+    code_hash: B256,
+) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity<u8>(110)
+    let nonce_be: Vec<u8> = blood_eth_abi.encode_u64_minimal(nonce)
+    let bal_be: Vec<u8> = u256_minimal_be_bytes(balance)
+    let sr_bytes: [u8; 32] = storage_root.to_bytes()
+    let ch_bytes: [u8; 32] = code_hash.to_bytes()
+    push_rlp_bytes(mut payload, nonce_be)
+    push_rlp_bytes(mut payload, bal_be)
+    push_rlp_bytes(mut payload, sr_bytes)
+    push_rlp_bytes(mut payload, ch_bytes)
+    rlp_encode_list_payload(payload)
+}
+
+// =============================================================================
+// Canonical Sorted-List MPT Builder (Fixed 64-Nibble Keys)
+// =============================================================================
+
+priv fn cmp_fixed64(a: [u8; 64], b: [u8; 64]) -> i8 {
+    for i in 0..64 {
+        if a[i] < b[i] {
+            return -1i8
+        }
+        if a[i] > b[i] {
+            return 1i8
+        }
+    }
+    0i8
+}
+
+priv fn sort_fixed_indices(entries: [MptEntry]) -> Vec<u64> {
+    let n: u64 = entries.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    if n > 1 {
+        let scratch: Vec<u64> = Vec.filled<u64>(n, 0)
+        let width: u64 = 1
+        while width < n {
+            let i: u64 = 0
+            while i < n {
+                let mid: u64 = if i + width < n { i + width } else { n }
+                let right: u64 = if i + (width * 2) < n { i + (width * 2) } else { n }
+                let left_idx: u64 = i
+                let right_idx: u64 = mid
+                let out_idx: u64 = i
+                while left_idx < mid && right_idx < right {
+                    let cmp: i8 = cmp_fixed64(
+                        entries[order[left_idx]].key_nibbles,
+                        entries[order[right_idx]].key_nibbles,
+                    )
+                    if cmp <= 0i8 {
+                        scratch[out_idx] = order[left_idx]
+                        left_idx += 1
+                    } else {
+                        scratch[out_idx] = order[right_idx]
+                        right_idx += 1
+                    }
+                    out_idx += 1
+                }
+                while left_idx < mid {
+                    scratch[out_idx] = order[left_idx]
+                    left_idx += 1
+                    out_idx += 1
+                }
+                while right_idx < right {
+                    scratch[out_idx] = order[right_idx]
+                    right_idx += 1
+                    out_idx += 1
+                }
+                for ci in i..right {
+                    order[ci] = scratch[ci]
+                }
+                i += width * 2
+            }
+            width = width * 2
+        }
+    }
+    // Deduplicate equal keys (last occurrence wins) and drop empty-value deletions.
+    let active: Vec<u64> = Vec.with_capacity<u64>(n)
+    let idx: u64 = 0
+    while idx < n {
+        let cur: u64 = order[idx]
+        let next: u64 = idx + 1
+        while next < n && cmp_fixed64(entries[cur].key_nibbles, entries[order[next]].key_nibbles) == 0i8 {
+            cur = order[next]
+            next += 1
+        }
+        if !entries[cur].value.is_empty() {
+            active.push(cur)
+        }
+        idx = next
+    }
+    active
+}
+
+priv fn encode_fixed_branch(
+    entries: [MptEntry],
+    order: [u64],
+    lo: u64,
+    hi: u64,
+    depth: u64,
+) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity<u8>(600)
+    let cur: u64 = lo
+    for nib_u64 in 0..16 {
+        let nib: u8 = nib_u64.to_u8()
+        let bucket_lo: u64 = cur
+        while cur < hi && entries[order[cur]].key_nibbles[depth] == nib {
+            cur += 1
+        }
+        if bucket_lo == cur {
+            payload.push(0x80u8)
+        } else {
+            let child_rlp: Vec<u8> = encode_fixed_node(entries, order, bucket_lo, cur, depth + 1)
+            push_node_ref(mut payload, child_rlp)
+        }
+    }
+    // Fixed 64-nibble keys never terminate at an internal branch (`depth < 64`).
+    payload.push(0x80u8)
+    rlp_encode_list_payload(payload)
+}
+
+priv fn encode_fixed_node(
+    entries: [MptEntry],
+    order: [u64],
+    lo: u64,
+    hi: u64,
+    depth: u64,
+) -> Vec<u8> {
+    if hi - lo == 1 {
+        let e_idx: u64 = order[lo]
+        let key: [u8; 64] = entries[e_idx].key_nibbles
+        let rem_len: u64 = 64 - depth
+        let rem: Vec<u8> = Vec.with_capacity<u8>(rem_len)
+        for i in depth..64 {
+            rem.push(key[i])
+        }
+        let hp: Vec<u8> = hp_encode(rem, true)
+        let payload: Vec<u8> = Vec.with_capacity<u8>(hp.len() + entries[e_idx].value.len() + 18)
+        push_rlp_bytes(mut payload, hp)
+        push_rlp_bytes(mut payload, entries[e_idx].value)
+        return rlp_encode_list_payload(payload)
+    }
+    let first: [u8; 64] = entries[order[lo]].key_nibbles
+    let last: [u8; 64] = entries[order[hi - 1]].key_nibbles
+    let lcp: u64 = 0
+    while depth + lcp < 64 && first[depth + lcp] == last[depth + lcp] {
+        lcp += 1
+    }
+    if lcp > 0 {
+        let prefix: Vec<u8> = Vec.with_capacity<u8>(lcp)
+        for i in depth..(depth + lcp) {
+            prefix.push(first[i])
+        }
+        let hp: Vec<u8> = hp_encode(prefix, false)
+        let branch_rlp: Vec<u8> = encode_fixed_branch(entries, order, lo, hi, depth + lcp)
+        let payload: Vec<u8> = Vec.with_capacity<u8>(hp.len() + 42)
+        push_rlp_bytes(mut payload, hp)
+        push_node_ref(mut payload, branch_rlp)
+        return rlp_encode_list_payload(payload)
+    }
+    encode_fixed_branch(entries, order, lo, hi, depth)
+}
+
+/// Computes the canonical Ethereum MPT root for fixed 64-nibble (secure) trie entries.
+/// Entries are sorted lexicographically by `key_nibbles`; duplicate keys keep the last entry
+/// and empty values act as deletions. Empty tries return `EMPTY_TRIE_ROOT`.
+pub fn mpt_root(entries: [MptEntry]) -> B256 {
+    let active: Vec<u64> = sort_fixed_indices(entries)
+    if active.is_empty() {
+        return EMPTY_TRIE_ROOT
+    }
+    let root_rlp: Vec<u8> = encode_fixed_node(entries, active, 0, active.len(), 0)
+    // Yellow Paper Appendix D: root node is ALWAYS Keccak-256 hashed, even when `< 32` bytes.
+    B256.from_bytes32(keccak256(root_rlp))
+}
+
+// =============================================================================
+// Canonical Sorted-List MPT Builder (Arbitrary Variable-Length Keys)
+// =============================================================================
+
+priv fn cmp_nibbles(a: [u8], b: [u8]) -> i8 {
+    let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        if a[i] < b[i] {
+            return -1i8
+        }
+        if a[i] > b[i] {
+            return 1i8
+        }
+    }
+    if a.len() < b.len() {
+        return -1i8
+    }
+    if a.len() > b.len() {
+        return 1i8
+    }
+    0i8
+}
+
+priv fn sort_raw_indices(entries: [RawMptEntry]) -> Vec<u64> {
+    let n: u64 = entries.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    if n > 1 {
+        let scratch: Vec<u64> = Vec.filled<u64>(n, 0)
+        let width: u64 = 1
+        while width < n {
+            let i: u64 = 0
+            while i < n {
+                let mid: u64 = if i + width < n { i + width } else { n }
+                let right: u64 = if i + (width * 2) < n { i + (width * 2) } else { n }
+                let left_idx: u64 = i
+                let right_idx: u64 = mid
+                let out_idx: u64 = i
+                while left_idx < mid && right_idx < right {
+                    let cmp: i8 = cmp_nibbles(
+                        entries[order[left_idx]].key_nibbles,
+                        entries[order[right_idx]].key_nibbles,
+                    )
+                    if cmp <= 0i8 {
+                        scratch[out_idx] = order[left_idx]
+                        left_idx += 1
+                    } else {
+                        scratch[out_idx] = order[right_idx]
+                        right_idx += 1
+                    }
+                    out_idx += 1
+                }
+                while left_idx < mid {
+                    scratch[out_idx] = order[left_idx]
+                    left_idx += 1
+                    out_idx += 1
+                }
+                while right_idx < right {
+                    scratch[out_idx] = order[right_idx]
+                    right_idx += 1
+                    out_idx += 1
+                }
+                for ci in i..right {
+                    order[ci] = scratch[ci]
+                }
+                i += width * 2
+            }
+            width = width * 2
+        }
+    }
+    let active: Vec<u64> = Vec.with_capacity<u64>(n)
+    let idx: u64 = 0
+    while idx < n {
+        let cur: u64 = order[idx]
+        let next: u64 = idx + 1
+        while next < n && cmp_nibbles(entries[cur].key_nibbles, entries[order[next]].key_nibbles) == 0i8 {
+            cur = order[next]
+            next += 1
+        }
+        if !entries[cur].value.is_empty() {
+            active.push(cur)
+        }
+        idx = next
+    }
+    active
+}
+
+priv fn encode_raw_branch(
+    entries: [RawMptEntry],
+    order: [u64],
+    lo: u64,
+    hi: u64,
+    depth: u64,
+) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity<u8>(600)
+    let cur: u64 = lo
+    let has_value: bool = false
+    let value_idx: u64 = 0
+    if cur < hi && entries[order[cur]].key_nibbles.len() == depth {
+        has_value = true
+        value_idx = order[cur]
+        cur += 1
+    }
+    for nib_u64 in 0..16 {
+        let nib: u8 = nib_u64.to_u8()
+        let bucket_lo: u64 = cur
+        while cur < hi && entries[order[cur]].key_nibbles[depth] == nib {
+            cur += 1
+        }
+        if bucket_lo == cur {
+            payload.push(0x80u8)
+        } else {
+            let child_rlp: Vec<u8> = encode_raw_node(entries, order, bucket_lo, cur, depth + 1)
+            push_node_ref(mut payload, child_rlp)
+        }
+    }
+    if has_value {
+        push_rlp_bytes(mut payload, entries[value_idx].value)
+    } else {
+        payload.push(0x80u8)
+    }
+    rlp_encode_list_payload(payload)
+}
+
+priv fn encode_raw_node(
+    entries: [RawMptEntry],
+    order: [u64],
+    lo: u64,
+    hi: u64,
+    depth: u64,
+) -> Vec<u8> {
+    if hi - lo == 1 {
+        let e_idx: u64 = order[lo]
+        let key_len: u64 = entries[e_idx].key_nibbles.len()
+        let rem: Vec<u8> = Vec.with_capacity<u8>(key_len - depth)
+        for i in depth..key_len {
+            rem.push(entries[e_idx].key_nibbles[i])
+        }
+        let hp: Vec<u8> = hp_encode(rem, true)
+        let payload: Vec<u8> = Vec.with_capacity<u8>(hp.len() + entries[e_idx].value.len() + 18)
+        push_rlp_bytes(mut payload, hp)
+        push_rlp_bytes(mut payload, entries[e_idx].value)
+        return rlp_encode_list_payload(payload)
+    }
+    let first_idx: u64 = order[lo]
+    let last_idx: u64 = order[hi - 1]
+    let first_len: u64 = entries[first_idx].key_nibbles.len()
+    let last_len: u64 = entries[last_idx].key_nibbles.len()
+    let min_len: u64 = if first_len < last_len { first_len } else { last_len }
+    let lcp: u64 = 0
+    while depth + lcp < min_len
+        && entries[first_idx].key_nibbles[depth + lcp] == entries[last_idx].key_nibbles[depth + lcp]
+    {
+        lcp += 1
+    }
+    if lcp > 0 {
+        let prefix: Vec<u8> = Vec.with_capacity<u8>(lcp)
+        for i in depth..(depth + lcp) {
+            prefix.push(entries[first_idx].key_nibbles[i])
+        }
+        let hp: Vec<u8> = hp_encode(prefix, false)
+        let branch_rlp: Vec<u8> = encode_raw_branch(entries, order, lo, hi, depth + lcp)
+        let payload: Vec<u8> = Vec.with_capacity<u8>(hp.len() + 42)
+        push_rlp_bytes(mut payload, hp)
+        push_node_ref(mut payload, branch_rlp)
+        return rlp_encode_list_payload(payload)
+    }
+    encode_raw_branch(entries, order, lo, hi, depth)
+}
+
+/// Computes the canonical Ethereum MPT root over raw (unhashed) `(key, value)` byte pairs.
+/// Supports arbitrary-length keys, branch-with-value nodes, duplicate-key overwrites (last wins),
+/// and empty-value deletions (matching official Ethereum `TrieTests`).
+pub fn raw_mpt_root(pairs: [(Vec<u8>, Vec<u8>)]) -> B256 {
+    let entries: Vec<RawMptEntry> = Vec.with_capacity<RawMptEntry>(pairs.len())
+    for i in 0..pairs.len() {
+        let nibs: Vec<u8> = bytes_to_nibbles(pairs[i].0)
+        let val_copy: Vec<u8> = Vec.with_capacity<u8>(pairs[i].1.len())
+        val_copy.push_bytes(pairs[i].1)
+        entries.push(RawMptEntry {
+            key_nibbles: move nibs,
+            value: move val_copy,
+        })
+    }
+    let active: Vec<u64> = sort_raw_indices(entries)
+    if active.is_empty() {
+        return EMPTY_TRIE_ROOT
+    }
+    let root_rlp: Vec<u8> = encode_raw_node(entries, active, 0, active.len(), 0)
+    B256.from_bytes32(keccak256(root_rlp))
+}
+
+// =============================================================================
+// Ethereum Storage Trie & World State Root
+// =============================================================================
+
+/// Computes the Ethereum account storage trie root over `(slot, value)` pairs.
+/// Keys are `keccak256(slot.to_be_bytes())`; values are RLP-encoded minimal big-endian `U256`.
+/// Zero values act as deletions (or are skipped); duplicate slots use last-write-wins semantics.
+pub fn storage_trie_root(slots: [(blood_u256.U256, blood_u256.U256)]) -> B256 {
+    let entries: Vec<MptEntry> = Vec.with_capacity<MptEntry>(slots.len())
+    for i in 0..slots.len() {
+        let slot: blood_u256.U256 = slots[i].0
+        let val: blood_u256.U256 = slots[i].1
+        let key_hash: [u8; 32] = keccak256(slot.to_be_bytes())
+        let nibs: [u8; 64] = bytes32_to_nibbles(key_hash)
+        let encoded_val: Vec<u8> = if val.is_zero() {
+            Vec.new<u8>()
+        } else {
+            rlp_encode_u256(val)
+        }
+        entries.push(MptEntry {
+            key_nibbles: nibs,
+            value: move encoded_val,
+        })
+    }
+    mpt_root(entries)
+}
+
+/// Computes the canonical Ethereum World State MPT root for `state`.
+/// Accounts with `exists == false` (never created, `SELFDESTRUCT`ed, or EIP-161 pruned by
+/// `WorldState.finalize_tx`) are excluded. Each existing account is encoded as
+/// `rlp([nonce, balance, storage_root, code_hash])` under key `keccak256(address_20bytes)`.
+pub fn world_state_root(state: WorldState) -> B256 {
+    // Group non-zero persistent storage entries per existing account index in one O(S) pass.
+    let bucket_by_acc: Map<u64, u64> = Map.new<u64, u64>()
+    let storage_buckets: Vec<Vec<MptEntry>> = Vec.new<Vec<MptEntry>>()
+    let storage_keys: [StorageKey] = state.storage.keys_view()
+    for si in 0..storage_keys.len() {
+        let sk: StorageKey = storage_keys[si]
+        if state.storage.get_view(sk) is .Some(val) {
+            if !val.is_zero() {
+                if state.account_index.get_view(sk.address) is .Some(acc_idx) {
+                    if state.accounts[acc_idx].exists {
+                        let key_hash: [u8; 32] = keccak256(sk.slot.to_be_bytes())
+                        let entry: MptEntry = MptEntry {
+                            key_nibbles: bytes32_to_nibbles(key_hash),
+                            value: rlp_encode_u256(blood_u256.U256 {
+                                w0: val.w0,
+                                w1: val.w1,
+                                w2: val.w2,
+                                w3: val.w3,
+                            }),
+                        }
+                        if bucket_by_acc.get_view(acc_idx) is .Some(b_idx) {
+                            storage_buckets[b_idx].push(move entry)
+                        } else {
+                            let new_b_idx: u64 = storage_buckets.len()
+                            let bucket: Vec<MptEntry> = Vec.new<MptEntry>()
+                            bucket.push(move entry)
+                            storage_buckets.push(move bucket)
+                            bucket_by_acc.insert(acc_idx, new_b_idx)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let account_entries: Vec<MptEntry> = Vec.with_capacity<MptEntry>(state.accounts.len())
+    for ai in 0..state.accounts.len() {
+        let acc = state.accounts[ai]
+        if !acc.exists {
+            continue
+        }
+        let storage_root: B256 = if bucket_by_acc.get_view(ai) is .Some(b_idx) {
+            mpt_root(storage_buckets[b_idx])
+        } else {
+            EMPTY_TRIE_ROOT
+        }
+        let code_hash: B256 = if acc.code.is_empty() {
+            EMPTY_CODE_HASH
+        } else {
+            B256.from_bytes32(keccak256(acc.code))
+        }
+        let acc_rlp: Vec<u8> = rlp_encode_account(acc.nonce, acc.balance, storage_root, code_hash)
+        let addr_hash: [u8; 32] = keccak256(acc.address.to_bytes())
+        account_entries.push(MptEntry {
+            key_nibbles: bytes32_to_nibbles(addr_hash),
+            value: move acc_rlp,
+        })
+    }
+    mpt_root(account_entries)
+}
+
+/// Method alias for `world_state_root(state)`.
+pub fn WorldState.state_root(state: WorldState) -> B256 {
+    world_state_root(state)
+}

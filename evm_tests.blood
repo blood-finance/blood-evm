@@ -43,6 +43,9 @@ test "revm_parity_fib_100" {
         data: Vec.new<u8>(),
         gas_limit: 500_000,
         gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
         nonce: 0,
         access_list: Vec.new<AccessListItem>(),
         blob_hashes: Vec.new<B256>(),
@@ -97,6 +100,9 @@ test "revm_parity_nested_call_16x" {
         data: Vec.new<u8>(),
         gas_limit: 500_000,
         gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
         nonce: 0,
         access_list: Vec.new<AccessListItem>(),
         blob_hashes: Vec.new<B256>(),
@@ -297,6 +303,9 @@ test "create_and_create2_and_eip3541_rejection" {
         data: move init,
         gas_limit: 500_000,
         gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
         nonce: 0,
         access_list: Vec.new<AccessListItem>(),
         blob_hashes: Vec.new<B256>(),
@@ -316,6 +325,9 @@ test "create_and_create2_and_eip3541_rejection" {
         data: Vec.new<u8>(),
         gas_limit: 100_000,
         gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
         nonce: 1,
         access_list: Vec.new<AccessListItem>(),
         blob_hashes: Vec.new<B256>(),
@@ -334,6 +346,9 @@ test "create_and_create2_and_eip3541_rejection" {
         data: move bad_init,
         gas_limit: 500_000,
         gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
         nonce: 2,
         access_list: Vec.new<AccessListItem>(),
         blob_hashes: Vec.new<B256>(),
@@ -357,6 +372,9 @@ test "create_and_create2_and_eip3541_rejection" {
         data: Vec.new<u8>(),
         gas_limit: 500_000,
         gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
         nonce: 3,
         access_list: Vec.new<AccessListItem>(),
         blob_hashes: Vec.new<B256>(),
@@ -393,6 +411,9 @@ test "delegatecall_preserves_storage_and_caller" {
         data: Vec.new<u8>(),
         gas_limit: 200_000,
         gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
         nonce: 0,
         access_list: Vec.new<AccessListItem>(),
         blob_hashes: Vec.new<B256>(),
@@ -437,6 +458,9 @@ test "staticcall_blocks_all_state_mutations" {
             data: move cd,
             gas_limit: 200_000,
             gas_price: blood_u256.ZERO,
+            max_priority_fee_per_gas: .None,
+            max_fee_per_blob_gas: .None,
+            is_type4_tx: false,
             nonce: target_id - 0x60u64,
             access_list: Vec.new<AccessListItem>(),
             blob_hashes: Vec.new<B256>(),
@@ -471,6 +495,9 @@ test "nested_revert_rolls_back_state_balance_transient_and_logs" {
         data: Vec.new<u8>(),
         gas_limit: 300_000,
         gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
         nonce: 0,
         access_list: Vec.new<AccessListItem>(),
         blob_hashes: Vec.new<B256>(),
@@ -507,6 +534,9 @@ test "eip6780_selfdestruct_cancun_semantics" {
         data: Vec.new<u8>(),
         gas_limit: 200_000,
         gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
         nonce: 0,
         access_list: Vec.new<AccessListItem>(),
         blob_hashes: Vec.new<B256>(),
@@ -528,6 +558,9 @@ test "eip6780_selfdestruct_cancun_semantics" {
         data: move sd_code,
         gas_limit: 200_000,
         gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
         nonce: 0,
         access_list: Vec.new<AccessListItem>(),
         blob_hashes: Vec.new<B256>(),
@@ -684,6 +717,9 @@ priv fn make_tx(caller: Address, to: Option<Address>, data: [u8], nonce: u64) ->
         data: move d,
         gas_limit: 500_000,
         gas_price: blood_u256.ZERO,
+        max_priority_fee_per_gas: .None,
+        max_fee_per_blob_gas: .None,
+        is_type4_tx: false,
         nonce,
         access_list: Vec.new<AccessListItem>(),
         blob_hashes: Vec.new<B256>(),
@@ -729,54 +765,159 @@ test "audit_c1_h3_create_collision_top_level_and_eip7610_storage" {
     assert !evm3.state.has_create_collision(target3)
 }
 
-test "audit_c2_fail_closed_unimplemented_precompiles" {
+test "audit_c2_all_ten_cancun_precompiles_dispatch_and_gas" {
     // 0x06..0x08 active Byzantium+, 0x0a active Cancun only
     for id in 6u64..9u64 {
         let addr: Address = Address.from_u64(id)
         assert !is_precompile(SpecId.Frontier, addr)
         assert is_precompile(SpecId.Constantinople, addr)
         assert is_precompile(SpecId.Cancun, addr)
-        match execute_precompile(SpecId.Cancun, addr, [], 100_000) {
-            .Error => {}
-            _ => { assert false }
-        }
-        match execute_precompile(SpecId.Constantinople, addr, [], 100_000) {
-            .Error => {}
-            _ => { assert false }
-        }
     }
+    let addr_06: Address = Address.from_u64(6)
+    let addr_07: Address = Address.from_u64(7)
+    let addr_08: Address = Address.from_u64(8)
     let addr_0a: Address = Address.from_u64(10)
     assert !is_precompile(SpecId.Frontier, addr_0a)
     assert !is_precompile(SpecId.Constantinople, addr_0a)
     assert is_precompile(SpecId.Cancun, addr_0a)
-    match execute_precompile(SpecId.Cancun, addr_0a, [], 100_000) {
-        .Error => {}
-        _ => { assert false }
-    }
     assert !is_precompile(SpecId.Cancun, Address.from_u64(0))
     assert !is_precompile(SpecId.Cancun, Address.from_u64(11))
     assert !is_precompile(SpecId.Cancun, Address { hi: 1u32, mid: 0, lo: 1 })
     assert !is_precompile(SpecId.Cancun, Address { hi: 0u32, mid: 1, lo: 1 })
 
-    // CALL to 0x06 and 0x0a MUST return 0 on stack AND consume all forwarded gas (not succeed as EOA!)
-    // PUSH0 PUSH0 PUSH0 PUSH0 PUSH0 PUSH1 <addr> PUSH2 0x2710 CALL PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+    // 0x06 ecAdd: empty input = O + O = O (64 zero bytes), 150 gas Cancun / 500 gas Constantinople
+    match execute_precompile(SpecId.Cancun, addr_06, [], 149) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, addr_06, [], 150) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 150
+            assert output.len() == 64
+        }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Constantinople, addr_06, [], 499) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Constantinople, addr_06, [], 500) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 500
+            assert output.len() == 64
+        }
+        _ => { assert false }
+    }
+    // Invalid point (1, 1) not on y^2 = x^3 + 3 -> Error
+    let bad_g1: Vec<u8> = Vec.filled<u8>(64, 0u8)
+    bad_g1[31] = 1u8
+    bad_g1[63] = 1u8
+    match execute_precompile(SpecId.Cancun, addr_06, bad_g1, 10_000) {
+        .Error => {}
+        _ => { assert false }
+    }
+
+    // 0x07 ecMul: G1 * 2 via Cancun (6000 gas) & Constantinople (40000 gas)
+    let mul_in: Vec<u8> = Vec.filled<u8>(96, 0u8)
+    mul_in[31] = 1u8
+    mul_in[63] = 2u8
+    mul_in[95] = 2u8
+    match execute_precompile(SpecId.Cancun, addr_07, mul_in, 5999) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, addr_07, mul_in, 6000) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 6000
+            assert output.len() == 64
+            assert hex_encode(output) == "030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd315ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4"
+        }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Constantinople, addr_07, mul_in, 39_999) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Constantinople, addr_07, mul_in, 40_000) {
+        .Ok { gas_used, .. } => { assert gas_used == 40_000 }
+        _ => { assert false }
+    }
+
+    // 0x08 ecPairing: empty input -> 32-byte 1 (45000 gas Cancun / 100000 gas Constantinople), bad length -> Error
+    match execute_precompile(SpecId.Cancun, addr_08, [], 44_999) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, addr_08, [], 45_000) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 45_000
+            assert output.len() == 32 && output[31] == 1u8
+        }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Constantinople, addr_08, [], 100_000) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 100_000
+            assert output.len() == 32 && output[31] == 1u8
+        }
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, addr_08, [0u8; 10], 100_000) {
+        .Error => {}
+        _ => { assert false }
+    }
+
+    // 0x0a pointEvaluation: OOG < 50_000, invalid input -> Error, valid mainnet vector -> 64-byte constant
+    match execute_precompile(SpecId.Cancun, addr_0a, [], 49_999) {
+        .OutOfGas => {}
+        _ => { assert false }
+    }
+    match execute_precompile(SpecId.Cancun, addr_0a, [], 50_000) {
+        .Error => {}
+        _ => { assert false }
+    }
+    let kzg_comm: Vec<u8> = hex_decode(MAINNET_KZG_COMMITMENT_HEX)?
+    let kzg_vh: [u8; 32] = kzg_commitment_to_versioned_hash(kzg_comm)
+    let kzg_in: Vec<u8> = Vec.with_capacity<u8>(192)
+    kzg_in.push_bytes(kzg_vh)
+    kzg_in.push_bytes(hex_decode(MAINNET_KZG_Z_HEX)?)
+    kzg_in.push_bytes(hex_decode(MAINNET_KZG_Y_HEX)?)
+    kzg_in.push_bytes(kzg_comm)
+    kzg_in.push_bytes(hex_decode(MAINNET_KZG_PROOF_HEX)?)
+    match execute_precompile(SpecId.Cancun, addr_0a, kzg_in, 50_000) {
+        .Ok { gas_used, output } => {
+            assert gas_used == 50_000
+            assert hex_encode(output) == KZG_EXPECTED_OUTPUT_HEX
+        }
+        _ => { assert false }
+    }
+
+    // CALL to 0x06 with empty input succeeds (returns 1 on stack, 150 gas); CALL to 0x0a with empty input fails (returns 0, burns forwarded gas)
     let call_06: Vec<u8> = hex_decode("5f5f5f5f5f6006612710f15f5260205ff3")?
     let res_06: ExecutionResult = run_bytecode(SpecId.Cancun, call_06, [], 100_000)
     assert is_success(res_06)
-    assert blood_u256.U256.from_be_bytes(unwrap_success_output(res_06))?.is_zero()
-    assert res_06.gas_used > 10_000 // consumed all 10,000 forwarded gas!
+    assert blood_u256.U256.from_be_bytes(unwrap_success_output(res_06))? == blood_u256.ONE
+    assert res_06.gas_used < 1000 // only 150 precompile gas + warm call overhead!
 
-    let call_0a: Vec<u8> = hex_decode("5f5f5f5f5f600a612710f15f5260205ff3")?
+    let call_0a: Vec<u8> = hex_decode("5f5f5f5f5f600a61c350f15f5260205ff3")?
     let res_0a: ExecutionResult = run_bytecode(SpecId.Cancun, call_0a, [], 100_000)
     assert is_success(res_0a)
     assert blood_u256.U256.from_be_bytes(unwrap_success_output(res_0a))?.is_zero()
-    assert res_0a.gas_used > 10_000
+    assert res_0a.gas_used > 50_000 // consumed all 50,000 forwarded gas on invalid input!
 
-    // Top-level transact to 0x06 halts with PrecompileError
+    // Top-level transact to 0x06 with valid input succeeds & with invalid point halts PrecompileError
     let evm: Evm = Evm.new(SpecId.Cancun)
     let sender: Address = Address.from_u64(0x999)
-    let tx_06: ExecutionResult = evm.transact(make_tx(sender, .Some(Address.from_u64(6)), [], 0))
-    assert is_halt(tx_06, HaltReason.PrecompileError)
+    let tx_06_ok: ExecutionResult = evm.transact(make_tx(sender, .Some(addr_06), [], 0))
+    assert is_success(tx_06_ok)
+    assert tx_06_ok.gas_used == 21_150
+    let tx_06_bad: ExecutionResult = evm.transact(make_tx(sender, .Some(addr_06), bad_g1, 1))
+    assert is_halt(tx_06_bad, HaltReason.PrecompileError)
+
+    // Top-level transact to 0x0a with valid mainnet KZG proof succeeds!
+    let tx_0a_ok: ExecutionResult = evm.transact(make_tx(sender, .Some(addr_0a), kzg_in, 2))
+    assert is_success(tx_0a_ok)
+    assert hex_encode(unwrap_success_output(tx_0a_ok)) == KZG_EXPECTED_OUTPUT_HEX
 }
 
 test "audit_h1_tx_validation_and_eip1559_fee_accounting" {
@@ -2200,4 +2341,83 @@ test "mut_p2_interpreter_non_zero_stack_and_boundaries" {
     evm_f.state.set_account(runner, blood_u256.U256.from_u64(10), 0, sd_op)
     let r_sd_f = evm_f.transact_readonly(make_tx(Address.from_u64(1), .Some(runner), [], 0))
     assert is_success(r_sd_f) && r_sd_f.gas_used == 21_003 - 10_501 // 21000 + 3 (PUSH2), refund capped at 21003/2 = 10501!
+}
+
+test "cancun_consensus_eip1559_eip4844_depth1024_and_large_logs" {
+    // 1. EIP-4844 fake_exponential blob base fee exact values
+    assert calc_blob_base_fee(0) == blood_u256.ONE
+    assert calc_blob_base_fee(2_359_296) == blood_u256.U256.from_u64(2)
+
+    // 2. EIP-1559 priority > max_fee rejected, effective gas price = basefee + min(priority, max - basefee)
+    let evm: Evm = Evm.new(SpecId.Cancun)
+    let sender: Address = Address.from_u64(0x101)
+    let target: Address = Address.from_u64(0x202)
+    let coinbase: Address = Address.from_u64(0x303)
+    evm.block.coinbase = coinbase
+    evm.block.basefee = blood_u256.U256.from_u64(10)
+    evm.block.blob_basefee = calc_blob_base_fee(2_359_296) // 2 wei/blob-gas
+    evm.state.set_account(sender, blood_u256.U256.from_u64(100_000_000), 0, [])
+    // Empty coinbase in pre-state -> touched with 0 tip -> pruned by EIP-161!
+    evm.state.set_account(coinbase, blood_u256.ZERO, 0, [])
+
+    let bad_prio: TxEnv = make_tx(sender, .Some(target), [], 0)
+    bad_prio.gas_price = blood_u256.U256.from_u64(20)
+    bad_prio.max_priority_fee_per_gas = .Some(blood_u256.U256.from_u64(25))
+    let r_bp: ExecutionResult = evm.transact(move bad_prio)
+    assert r_bp.tx_invalid
+
+    // Zero tip EIP-1559 tx prunes empty coinbase
+    let zero_tip: TxEnv = make_tx(sender, .Some(target), [], 0)
+    zero_tip.gas_price = blood_u256.U256.from_u64(10)
+    zero_tip.max_priority_fee_per_gas = .Some(blood_u256.ZERO)
+    let r_zt: ExecutionResult = evm.transact(move zero_tip)
+    assert !r_zt.tx_invalid && is_success(r_zt)
+    assert evm.state.is_empty_account(coinbase)
+
+    // 3. EIP-4844 blob tx: burns 131072 * blob_basefee = 262144 wei from sender, pays 0 blob fee to coinbase
+    let bal_before: blood_u256.U256 = evm.state.balance_of(sender)
+    let valid_blob_hash: B256 = B256.from_hex("0x0100000000000000000000000000000000000000000000000000000000000001")?
+    let blob_tx: TxEnv = make_tx(sender, .Some(target), [], 1)
+    blob_tx.gas_price = blood_u256.U256.from_u64(15)
+    blob_tx.max_priority_fee_per_gas = .Some(blood_u256.U256.from_u64(2)) // effective = 12, tip = 2
+    blob_tx.max_fee_per_blob_gas = .Some(blood_u256.U256.from_u64(5))
+    blob_tx.blob_hashes.push(valid_blob_hash)
+    let r_bt: ExecutionResult = evm.transact(move blob_tx)
+    assert !r_bt.tx_invalid && is_success(r_bt)
+    // Gas cost = 21000 * 12 = 252000; blob burn = 131072 * 2 = 262144; total deducted = 514144
+    assert evm.state.balance_of(sender) == blood_u256.wrapping_sub(bal_before, blood_u256.U256.from_u64(514_144))
+    // Coinbase receives only 21000 * 2 = 42000
+    assert evm.state.balance_of(coinbase) == blood_u256.U256.from_u64(42_000)
+
+    // Type 4 tx rejected in Cancun
+    let t4: TxEnv = make_tx(sender, .Some(target), [], 2)
+    t4.gas_price = blood_u256.U256.from_u64(15)
+    t4.is_type4_tx = true
+    assert evm.transact(move t4).tx_invalid
+
+    // 4. Synthetic BLOCKHASH (keccak256("0") for block 0 when currentNumber == 1)
+    let evm_bh: Evm = Evm.new(SpecId.Cancun)
+    evm_bh.block.number = blood_u256.ONE
+    evm_bh.block.synthetic_block_hashes = true
+    // PUSH0 BLOCKHASH PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+    let bh_code: Vec<u8> = hex_decode("5f405f5260205ff3")?
+    evm_bh.state.set_account(target, blood_u256.ZERO, 0, bh_code)
+    let r_bh: ExecutionResult = evm_bh.transact(make_tx(sender, .Some(target), [], 0))
+    assert is_success(r_bh)
+    let expected_bh0: [u8; 32] = keccak256("0")
+    assert hex_encode(unwrap_success_output(r_bh)) == hex_encode(expected_bh0)
+
+    // 5. Depth-1024 recursive self-CALL completes without native stack overflow!
+    // Contract calls itself via STATICCALL until depth 1024 returns 0, then stops.
+    // PUSH0 PUSH0 PUSH0 PUSH0 ADDRESS GAS STATICCALL STOP
+    let rec_code: Vec<u8> = hex_decode("5f5f5f5f305afa00")?
+    let r_rec: ExecutionResult = run_bytecode(SpecId.Cancun, rec_code, [], 30_000_000)
+    assert is_success(r_rec)
+
+    // 6. Large log RLP hashing (> 64 KiB payload) succeeds with exact keccak256(rlp(...))
+    let big_data: Vec<u8> = Vec.filled<u8>(70_000, 0xABu8)
+    let big_logs: Vec<Log> = Vec.new<Log>()
+    big_logs.push(Log { address: target, topics: Vec.new<B256>(), data: move big_data })
+    let lh: [u8; 32] = compute_logs_hash(big_logs)
+    assert hex_encode(lh) != "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
 }

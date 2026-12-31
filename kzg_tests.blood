@@ -1,0 +1,337 @@
+namespace blood_evm
+
+// Comprehensive Pure-Blood unit, cryptographic, EIP-4844 KZG mainnet parity,
+// negative security, and performance tests for `bls12_381.blood`.
+
+priv fn build_kzg_input(
+    versioned_hash: [u8],
+    z: [u8],
+    y: [u8],
+    commitment: [u8],
+    proof: [u8],
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(
+        versioned_hash.len() + z.len() + y.len() + commitment.len() + proof.len(),
+    )
+    out.push_bytes(versioned_hash)
+    out.push_bytes(z)
+    out.push_bytes(y)
+    out.push_bytes(commitment)
+    out.push_bytes(proof)
+    out
+}
+
+const KZG_EXPECTED_OUTPUT_HEX: str = "000000000000000000000000000000000000000000000000000000000000100073eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001"
+
+// Official Ethereum Mainnet `c-kzg-4844` / `revm` test vector
+// (`verify_kzg_proof_case_correct_proof_31ebd010e6098750`).
+const MAINNET_KZG_COMMITMENT_HEX: str = "8f59a8d2a1a625a17f3fea0fe5eb8c896db3764f3185481bc22f91b4aaffcca25f26936857bc3a7c2539ea8ec3a952b7"
+const MAINNET_KZG_Z_HEX: str = "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+const MAINNET_KZG_Y_HEX: str = "1522a4a7f34e1ea350ae07c29c96c7e79655aa926122e95fe69fcbd932ca49e9"
+const MAINNET_KZG_PROOF_HEX: str = "a62ad71d14c5719385c0686f1871430475bf3a00f0aa3f7b8dd99a9abc2160744faf0070725e00b60ad9a026a15b1a8c"
+
+// =============================================================================
+// 1. Base Field `F_q` & Tower `F_{q^2}` Arithmetic
+// =============================================================================
+
+test "kzg_bls_fp_arithmetic_and_sqrt" {
+    let one_raw: BlsFp = BlsFp { l0: 1, l1: 0, l2: 0, l3: 0, l4: 0, l5: 0 }
+    assert bls_fp_to_mont(one_raw) == BLS_FP_ONE
+    assert bls_fp_from_mont(BLS_FP_ONE) == one_raw
+
+    let a_raw: BlsFp = BlsFp {
+        l0: 0x1234_5678_9abc_def0u64,
+        l1: 0xfedc_ba98_7654_3210u64,
+        l2: 0x0102_0304_0506_0708u64,
+        l3: 0x1122_3344_5566_7788u64,
+        l4: 0x99aa_bbcc_ddee_ff00u64,
+        l5: 0x0a0b_0c0d_0e0f_1011u64,
+    }
+    let a: BlsFp = bls_fp_to_mont(a_raw)
+    assert bls_fp_from_mont(a) == a_raw
+
+    // Additive & multiplicative identities and inverses
+    assert bls_fp_add(a, bls_fp_neg(a)) == BLS_FP_ZERO
+    assert bls_fp_sub(a, a) == BLS_FP_ZERO
+    assert bls_fp_mul(a, BLS_FP_ONE) == a
+    assert bls_fp_sqr(a) == bls_fp_mul(a, a)
+
+    let a_inv: BlsFp = bls_fp_inv(a) ?? BLS_FP_ZERO
+    assert bls_fp_mul(a, a_inv) == BLS_FP_ONE
+    assert bls_fp_inv(BLS_FP_ZERO) == .None
+
+    // Square root round-trip
+    let a2: BlsFp = bls_fp_sqr(a)
+    let root: BlsFp = bls_fp_sqrt(a2) ?? BLS_FP_ZERO
+    assert root == a || root == bls_fp_neg(a)
+
+    // `q - 1` (i.e. `-1`) has no square root in `F_q` since `q == 3 mod 4`
+    let neg_one: BlsFp = bls_fp_neg(BLS_FP_ONE)
+    assert bls_fp_sqr(neg_one) == BLS_FP_ONE
+    assert bls_fp_sqrt(neg_one) == .None
+}
+
+test "kzg_bls_fp2_and_g2_trusted_setup_decompression" {
+    // Verify `BLS_G2_GEN` matches decompression of official `trusted_setup.txt` `G2_SETUP[0]`
+    let g2_gen_bytes: Vec<u8> = hex_decode("93e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8")?
+    let g2_gen_dec: BlsG2Affine = bls_g2_from_compressed(g2_gen_bytes) ?? BLS_G2_INF
+    assert !g2_gen_dec.inf
+    assert g2_gen_dec == BLS_G2_GEN
+
+    // Verify `KZG_TRUSTED_SETUP_G2` matches decompression of official `trusted_setup.txt` `G2_SETUP[1]`
+    let g2_tau_bytes: Vec<u8> = hex_decode("b5bfd7dd8cdeb128843bc287230af38926187075cbfbefa81009a2ce615ac53d2914e5870cb452d2afaaab24f3499f72185cbfee53492714734429b7b38608e23926c911cceceac9a36851477ba4c60b087041de621000edc98edada20c1def2")?
+    let g2_tau_dec: BlsG2Affine = bls_g2_from_compressed(g2_tau_bytes) ?? BLS_G2_INF
+    assert !g2_tau_dec.inf
+    assert g2_tau_dec == KZG_TRUSTED_SETUP_G2
+
+    // Verify `F_{q^2}` inverse and square root
+    let z: BlsFp2 = BlsFp2 { c0: BLS_G2_GEN.x.c0, c1: BLS_G2_GEN.x.c1 }
+    let z_inv: BlsFp2 = bls_fp2_inv(z) ?? BLS_FP2_ZERO
+    assert bls_fp2_mul(z, z_inv) == BLS_FP2_ONE
+    let z2: BlsFp2 = bls_fp2_sqr(z)
+    let r: BlsFp2 = bls_fp2_sqrt(z2) ?? BLS_FP2_ZERO
+    assert r == z || r == bls_fp2_neg(z)
+}
+
+// =============================================================================
+// 2. G1 Compression, Subgroup Check, & Optimal Ate Pairing
+// =============================================================================
+
+test "kzg_bls_g1_codec_and_subgroup_checks" {
+    // Canonical G1 generator compressed round-trip
+    let g1_hex: str = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+    let g1_bytes: Vec<u8> = hex_decode(g1_hex)?
+    let g1_dec: BlsG1Affine = bls_g1_from_compressed(g1_bytes) ?? BLS_G1_INF
+    assert !g1_dec.inf
+    assert g1_dec == BLS_G1_GEN
+    assert hex_encode(bls_g1_to_compressed(BLS_G1_GEN)) == g1_hex
+
+    // Valid point at infinity
+    let inf_bytes: Vec<u8> = hex_decode("c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")?
+    let inf_dec: BlsG1Affine = bls_g1_from_compressed(inf_bytes) ?? BLS_G1_GEN
+    assert inf_dec.inf
+
+    // Invalid infinity encodings: sort flag set (`0xe0..`), non-zero payload (`0xc0..01`)
+    let bad_inf_sort: Vec<u8> = hex_decode("e00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")?
+    assert bls_g1_from_compressed(bad_inf_sort) == .None
+    let bad_inf_data: Vec<u8> = hex_decode("c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001")?
+    assert bls_g1_from_compressed(bad_inf_data) == .None
+
+    // Missing compression bit (`0x00..`)
+    let bad_uncomp: Vec<u8> = hex_decode("17f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb")?
+    assert bls_g1_from_compressed(bad_uncomp) == .None
+
+    // Non-canonical `x == q`
+    let bad_x_ge_q: Vec<u8> = hex_decode("9a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab")?
+    assert bls_g1_from_compressed(bad_x_ge_q) == .None
+
+    // Off-curve `x = 1` (`1^3 + 4 = 5` is a quadratic non-residue mod `q`)
+    let off_curve: Vec<u8> = hex_decode("800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001")?
+    assert bls_g1_from_compressed(off_curve) == .None
+
+    // On-curve NON-SUBGROUP point `x = 4` (`4^3 + 4 = 68` IS a QR mod `q`, but point is NOT in prime-order `r` subgroup!)
+    let non_subgroup: Vec<u8> = hex_decode("800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004")?
+    assert bls_g1_from_compressed(non_subgroup) == .None
+
+    // Verify `[BLS_MODULUS]G1 == O`
+    assert bls_g1_scalar_mul(BLS_G1_GEN, BLS_MODULUS).inf
+}
+
+test "kzg_bls_pairing_bilinearity_and_multi_pair" {
+    let e_gen: BlsFp12 = bls12_381_pairing(BLS_G1_GEN, BLS_G2_GEN)
+    assert e_gen != BLS_FP12_ONE
+
+    // Bilinearity: `e([7]G1, [11]G2) == e([11]G1, [7]G2) == e([77]G1, G2)`
+    let g1_7: BlsG1Affine = bls_g1_scalar_mul(BLS_G1_GEN, blood_u256.U256.from_u64(7))
+    let g1_11: BlsG1Affine = bls_g1_scalar_mul(BLS_G1_GEN, blood_u256.U256.from_u64(11))
+    let g1_77: BlsG1Affine = bls_g1_scalar_mul(BLS_G1_GEN, blood_u256.U256.from_u64(77))
+    let g2_7: BlsG2Affine = bls_g2_scalar_mul(BLS_G2_GEN, blood_u256.U256.from_u64(7))
+    let g2_11: BlsG2Affine = bls_g2_scalar_mul(BLS_G2_GEN, blood_u256.U256.from_u64(11))
+
+    let e1: BlsFp12 = bls12_381_pairing(g1_7, g2_11)
+    let e2: BlsFp12 = bls12_381_pairing(g1_11, g2_7)
+    let e3: BlsFp12 = bls12_381_pairing(g1_77, BLS_G2_GEN)
+    assert e1 != BLS_FP12_ONE
+    assert e1 == e2
+    assert e1 == e3
+
+    // Multi-pairing check: `e([7]G1, [11]G2) * e([-77]G1, G2) == 1`
+    let g1_7_b: BlsG1Affine = BlsG1Affine { x: g1_7.x, y: g1_7.y, inf: g1_7.inf }
+    let g2_11_b: BlsG2Affine = BlsG2Affine {
+        x: BlsFp2 { c0: g2_11.x.c0, c1: g2_11.x.c1 },
+        y: BlsFp2 { c0: g2_11.y.c0, c1: g2_11.y.c1 },
+        inf: g2_11.inf,
+    }
+    let ok_pairs: [BlsPairingPair; 2] = [
+        BlsPairingPair { g1: move g1_7, g2: move g2_11 },
+        BlsPairingPair { g1: bls_g1_neg(g1_77), g2: BLS_G2_GEN },
+    ]
+    assert bls12_381_pairing_check(ok_pairs)
+
+    // Non-cancelling multi-pairing MUST return false
+    let bad_pairs: [BlsPairingPair; 2] = [
+        BlsPairingPair { g1: move g1_7_b, g2: move g2_11_b },
+        BlsPairingPair { g1: move g1_77, g2: BLS_G2_GEN },
+    ]
+    assert !bls12_381_pairing_check(bad_pairs)
+
+    // Infinity pairs trivially satisfy product == 1
+    let inf_pairs: [BlsPairingPair; 2] = [
+        BlsPairingPair { g1: BLS_G1_INF, g2: BLS_G2_GEN },
+        BlsPairingPair { g1: BLS_G1_GEN, g2: BLS_G2_INF },
+    ]
+    assert bls12_381_pairing_check(inf_pairs)
+}
+
+// =============================================================================
+// 3. EIP-4844 KZG Point Evaluation Precompile (`0x0a`) — Valid Vectors
+// =============================================================================
+
+test "kzg_point_evaluation_official_mainnet_vector" {
+    let commitment: Vec<u8> = hex_decode(MAINNET_KZG_COMMITMENT_HEX)?
+    let vh: [u8; 32] = kzg_commitment_to_versioned_hash(commitment)
+    let z: Vec<u8> = hex_decode(MAINNET_KZG_Z_HEX)?
+    let y: Vec<u8> = hex_decode(MAINNET_KZG_Y_HEX)?
+    let proof: Vec<u8> = hex_decode(MAINNET_KZG_PROOF_HEX)?
+
+    let input: Vec<u8> = build_kzg_input(vh, z, y, commitment, proof)
+    assert input.len() == 192
+
+    let out: Vec<u8> = kzg_point_evaluation(input) ?? Vec.new<u8>()
+    assert out.len() == 64
+    assert hex_encode(out) == KZG_EXPECTED_OUTPUT_HEX
+}
+
+test "kzg_point_evaluation_derived_linear_combination_vector" {
+    // Given official valid `(C, z, y, pi)`, `P'(X) = 3 * P(X) + 42` has
+    // `C' = [3]C + [42]G1`, `y' = (3*y + 42) mod BLS_MODULUS`, `pi' = [3]pi` at the same `z`.
+    let c_raw: Vec<u8> = hex_decode(MAINNET_KZG_COMMITMENT_HEX)?
+    let pi_raw: Vec<u8> = hex_decode(MAINNET_KZG_PROOF_HEX)?
+    let c_pt: BlsG1Affine = bls_g1_from_compressed(c_raw) ?? BLS_G1_INF
+    let pi_pt: BlsG1Affine = bls_g1_from_compressed(pi_raw) ?? BLS_G1_INF
+
+    let c_prime: BlsG1Affine = bls_g1_add(
+        bls_g1_scalar_mul(c_pt, blood_u256.U256.from_u64(3)),
+        bls_g1_scalar_mul(BLS_G1_GEN, blood_u256.U256.from_u64(42)),
+    )
+    let pi_prime: BlsG1Affine = bls_g1_scalar_mul(pi_pt, blood_u256.U256.from_u64(3))
+
+    let c_prime_bytes: [u8; 48] = bls_g1_to_compressed(c_prime)
+    let pi_prime_bytes: [u8; 48] = bls_g1_to_compressed(pi_prime)
+    let vh: [u8; 32] = kzg_commitment_to_versioned_hash(c_prime_bytes)
+    let z: Vec<u8> = hex_decode(MAINNET_KZG_Z_HEX)?
+    let y_prime: Vec<u8> = hex_decode("3f67edf7d9ea5be9f20a1747d5c457b6c300ffb72368bc1fb3df638b985edde5")?
+
+    let input: Vec<u8> = build_kzg_input(vh, z, y_prime, c_prime_bytes, pi_prime_bytes)
+    let out: Vec<u8> = kzg_point_evaluation(input) ?? Vec.new<u8>()
+    assert out.len() == 64
+    assert hex_encode(out) == KZG_EXPECTED_OUTPUT_HEX
+}
+
+test "kzg_point_evaluation_constant_and_zero_polynomials" {
+    // Constant polynomial `P(X) = 12345`: `C = [12345]G1`, `proof = O`, `y = 12345`, arbitrary `z = 999999`
+    let c_const: BlsG1Affine = bls_g1_scalar_mul(BLS_G1_GEN, blood_u256.U256.from_u64(12345))
+    let c_bytes: [u8; 48] = bls_g1_to_compressed(c_const)
+    let pi_bytes: [u8; 48] = bls_g1_to_compressed(BLS_G1_INF)
+    let vh: [u8; 32] = kzg_commitment_to_versioned_hash(c_bytes)
+    let z_bytes: [u8; 32] = blood_u256.U256.from_u64(999999).to_be_bytes()
+    let y_bytes: [u8; 32] = blood_u256.U256.from_u64(12345).to_be_bytes()
+
+    let input_const: Vec<u8> = build_kzg_input(vh, z_bytes, y_bytes, c_bytes, pi_bytes)
+    let out_const: Vec<u8> = kzg_point_evaluation(input_const) ?? Vec.new<u8>()
+    assert hex_encode(out_const) == KZG_EXPECTED_OUTPUT_HEX
+
+    // Zero polynomial `P(X) = 0`: `C = O`, `proof = O`, `y = 0`, `z = 0`
+    let zero_vh: [u8; 32] = kzg_commitment_to_versioned_hash(pi_bytes)
+    let zero_scalar: [u8; 32] = blood_u256.ZERO.to_be_bytes()
+    let input_zero: Vec<u8> = build_kzg_input(zero_vh, zero_scalar, zero_scalar, pi_bytes, pi_bytes)
+    let out_zero: Vec<u8> = kzg_point_evaluation(input_zero) ?? Vec.new<u8>()
+    assert hex_encode(out_zero) == KZG_EXPECTED_OUTPUT_HEX
+}
+
+// =============================================================================
+// 4. EIP-4844 KZG Point Evaluation Precompile (`0x0a`) — Rejection Vectors
+// =============================================================================
+
+test "kzg_point_evaluation_rejects_invalid_inputs" {
+    let commitment: Vec<u8> = hex_decode(MAINNET_KZG_COMMITMENT_HEX)?
+    let vh: [u8; 32] = kzg_commitment_to_versioned_hash(commitment)
+    let z: Vec<u8> = hex_decode(MAINNET_KZG_Z_HEX)?
+    let y: Vec<u8> = hex_decode(MAINNET_KZG_Y_HEX)?
+    let proof: Vec<u8> = hex_decode(MAINNET_KZG_PROOF_HEX)?
+
+    // 1. Wrong input lengths: 0, 191, 193
+    assert kzg_point_evaluation([]) == .None
+    let valid_input: Vec<u8> = build_kzg_input(vh, z, y, commitment, proof)
+    let short_input: Vec<u8> = Vec.with_capacity<u8>(191)
+    for i in 0..191 {
+        short_input.push(valid_input[i])
+    }
+    assert kzg_point_evaluation(short_input) == .None
+    let long_input: Vec<u8> = Vec.with_capacity<u8>(193)
+    long_input.push_bytes(valid_input)
+    long_input.push(0u8)
+    assert kzg_point_evaluation(long_input) == .None
+
+    // 2. Wrong version byte (`0x02` instead of `0x01`)
+    let bad_ver: Vec<u8> = build_kzg_input(vh, z, y, commitment, proof)
+    bad_ver[0] = 0x02u8
+    assert kzg_point_evaluation(bad_ver) == .None
+
+    // 3. Wrong versioned hash digest (flip bit in byte 31)
+    let bad_hash: Vec<u8> = build_kzg_input(vh, z, y, commitment, proof)
+    bad_hash[31] = bad_hash[31] ^ 0x01u8
+    assert kzg_point_evaluation(bad_hash) == .None
+
+    // 4. `z == BLS_MODULUS` and `y == BLS_MODULUS` (out of scalar field range!)
+    let modulus_bytes: [u8; 32] = BLS_MODULUS.to_be_bytes()
+    let bad_z: Vec<u8> = build_kzg_input(vh, modulus_bytes, y, commitment, proof)
+    assert kzg_point_evaluation(bad_z) == .None
+    let bad_y: Vec<u8> = build_kzg_input(vh, z, modulus_bytes, commitment, proof)
+    assert kzg_point_evaluation(bad_y) == .None
+
+    // 5. Invalid G1 compression on commitment (`0x00..`) with matching versioned hash
+    let bad_comp: Vec<u8> = hex_decode("0f59a8d2a1a625a17f3fea0fe5eb8c896db3764f3185481bc22f91b4aaffcca25f26936857bc3a7c2539ea8ec3a952b7")?
+    let bad_comp_vh: [u8; 32] = kzg_commitment_to_versioned_hash(bad_comp)
+    assert kzg_point_evaluation(build_kzg_input(bad_comp_vh, z, y, bad_comp, proof)) == .None
+
+    // 6. Off-curve G1 commitment (`x = 1`)
+    let off_curve: Vec<u8> = hex_decode("800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001")?
+    let off_curve_vh: [u8; 32] = kzg_commitment_to_versioned_hash(off_curve)
+    assert kzg_point_evaluation(build_kzg_input(off_curve_vh, z, y, off_curve, proof)) == .None
+
+    // 7. On-curve NON-SUBGROUP G1 commitment & proof (`x = 4`)
+    let non_sub: Vec<u8> = hex_decode("800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004")?
+    let non_sub_vh: [u8; 32] = kzg_commitment_to_versioned_hash(non_sub)
+    assert kzg_point_evaluation(build_kzg_input(non_sub_vh, z, y, non_sub, proof)) == .None
+    assert kzg_point_evaluation(build_kzg_input(vh, z, y, commitment, non_sub)) == .None
+
+    // 8. Valid G1 proof point (`G1_GEN`) that fails the pairing check
+    let wrong_proof: [u8; 48] = bls_g1_to_compressed(BLS_G1_GEN)
+    assert kzg_point_evaluation(build_kzg_input(vh, z, y, commitment, wrong_proof)) == .None
+
+    // 9. Wrong `y` (`y ^ 1`) fails pairing check
+    let wrong_y: Vec<u8> = hex_decode(MAINNET_KZG_Y_HEX)?
+    wrong_y[31] = wrong_y[31] ^ 0x01u8
+    assert kzg_point_evaluation(build_kzg_input(vh, z, wrong_y, commitment, proof)) == .None
+}
+
+/// Benchmarks full EIP-4844 `kzg_point_evaluation` precompile execution on the official mainnet vector.
+pub fn bench_kzg_point_evaluation(mut b: std.perf.Bencher) -> u64 {
+    let commitment: Vec<u8> = hex_decode(MAINNET_KZG_COMMITMENT_HEX) ?? Vec.new<u8>()
+    let vh: [u8; 32] = kzg_commitment_to_versioned_hash(commitment)
+    let z: Vec<u8> = hex_decode(MAINNET_KZG_Z_HEX) ?? Vec.new<u8>()
+    let y: Vec<u8> = hex_decode(MAINNET_KZG_Y_HEX) ?? Vec.new<u8>()
+    let proof: Vec<u8> = hex_decode(MAINNET_KZG_PROOF_HEX) ?? Vec.new<u8>()
+    let input: Vec<u8> = build_kzg_input(vh, z, y, commitment, proof)
+    let acc: u64 = 0
+    while b.step() {
+        match kzg_point_evaluation(input) {
+            .Some(out) => {
+                acc = acc.wrapping_add(out.len())
+            }
+            .None => {}
+        }
+    }
+    acc.black_box()
+}

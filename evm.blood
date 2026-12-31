@@ -29,6 +29,7 @@ pub fn Evm.with_env(spec: SpecId, move block: BlockEnv, move state: WorldState) 
 priv fn rejected_tx_result(reason: HaltReason, gas_limit: u64) -> ExecutionResult {
     ExecutionResult {
         outcome: ExecutionOutcome.Halt { reason },
+        tx_invalid: true,
         gas_used: 0,
         gas_refunded: 0,
         gas_remaining: gas_limit,
@@ -91,6 +92,7 @@ pub fn Evm.execute_frame(mut evm: Evm, move frame: CallFrame) -> ExecutionResult
 
     ExecutionResult {
         outcome: move res.outcome,
+        tx_invalid: false,
         gas_used: final_used,
         gas_refunded: refunded,
         gas_remaining: final_rem,
@@ -104,8 +106,43 @@ pub fn Evm.execute_frame(mut evm: Evm, move frame: CallFrame) -> ExecutionResult
 /// `commit = false` rolls back all state changes after execution — matching `revm`'s `transact()`).
 priv fn Evm.transact_inner(mut evm: Evm, move tx: TxEnv, commit: bool) -> ExecutionResult {
     let is_create: bool = tx.to.is_none()
+    let is_blob_tx: bool = tx.max_fee_per_blob_gas.is_some()
 
     // Pre-execution validation BEFORE any state mutation:
+    // 0. Reject pre-fork Type 4 (EIP-7702) transactions in Cancun and earlier.
+    if tx.is_type4_tx {
+        return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    }
+
+    // 0b. EIP-4844 Type 3 blob transaction validation.
+    let max_blob_fee: blood_u256.U256 = blood_u256.ZERO
+    let total_blob_gas: u64 = 0
+    if is_blob_tx {
+        if !evm.spec.has_cancun() || is_create {
+            return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+        }
+        let n_blobs: u64 = tx.blob_hashes.len()
+        if n_blobs == 0 || n_blobs > MAX_BLOBS_PER_BLOCK {
+            return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+        }
+        for bi in 0..n_blobs {
+            let v_byte: u8 = ((tx.blob_hashes[bi].value.w3 >> 56) & 0xFFu64).to_u8()
+            if v_byte != KZG_VERSIONED_HASH_VERSION {
+                return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+            }
+        }
+        max_blob_fee = tx.max_fee_per_blob_gas ?? blood_u256.ZERO
+        if blood_u256.lt(max_blob_fee, evm.block.blob_basefee) {
+            return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+        }
+        total_blob_gas = n_blobs * GAS_PER_BLOB
+    }
+
+    // 0c. Block gas allowance: tx.gas_limit <= block.gas_limit
+    if blood_u256.gt(blood_u256.U256.from_u64(tx.gas_limit), evm.block.gas_limit) {
+        return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    }
+
     // 1. EIP-3860 initcode size limit
     if is_create && evm.spec.has_cancun() && tx.data.len() > MAX_INITCODE_SIZE {
         return rejected_tx_result(HaltReason.CreateInitCodeSizeLimit, tx.gas_limit)
@@ -129,21 +166,65 @@ priv fn Evm.transact_inner(mut evm: Evm, move tx: TxEnv, commit: bool) -> Execut
         return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
     }
 
-    // 5. EIP-1559: effective gas_price >= block.basefee on Cancun
-    if evm.spec.has_cancun() && blood_u256.lt(tx.gas_price, evm.block.basefee) {
-        return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    // 5. EIP-1559 fee validation and effective gas price calculation.
+    let max_fee_per_gas: blood_u256.U256 = tx.gas_price
+    let effective_gas_price: blood_u256.U256 = tx.gas_price
+    match tx.max_priority_fee_per_gas {
+        .Some(max_priority_fee) => {
+            if blood_u256.gt(max_priority_fee, max_fee_per_gas) {
+                return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+            }
+            if evm.spec.has_cancun() {
+                if blood_u256.lt(max_fee_per_gas, evm.block.basefee) {
+                    return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+                }
+                let max_tip: blood_u256.U256 = blood_u256.wrapping_sub(max_fee_per_gas, evm.block.basefee)
+                let tip: blood_u256.U256 = if blood_u256.lt(max_priority_fee, max_tip) {
+                    max_priority_fee
+                } else {
+                    max_tip
+                }
+                effective_gas_price = blood_u256.wrapping_add(evm.block.basefee, tip)
+            }
+        }
+        .None => {
+            if evm.spec.has_cancun() && blood_u256.lt(max_fee_per_gas, evm.block.basefee) {
+                return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+            }
+        }
     }
 
-    // 6. Checked balance sufficiency: sender_balance >= tx.value + tx.gas_limit * tx.gas_price
+    // 6. Checked balance sufficiency:
+    //    sender_balance >= tx.value + tx.gas_limit * max_fee_per_gas + total_blob_gas * max_fee_per_blob_gas
     let max_gas_fee: blood_u256.U256 = blood_u256.checked_mul(
         blood_u256.U256.from_u64(tx.gas_limit),
-        tx.gas_price,
+        max_fee_per_gas,
     ) ?? return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
-    let total_upfront: blood_u256.U256 = blood_u256.checked_add(tx.value, max_gas_fee)
+    let max_blob_cost: blood_u256.U256 = if is_blob_tx {
+        blood_u256.checked_mul(blood_u256.U256.from_u64(total_blob_gas), max_blob_fee)
+            ?? return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    } else {
+        blood_u256.ZERO
+    }
+    let val_plus_gas: blood_u256.U256 = blood_u256.checked_add(tx.value, max_gas_fee)
+        ?? return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
+    let total_upfront: blood_u256.U256 = blood_u256.checked_add(val_plus_gas, max_blob_cost)
         ?? return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
     if blood_u256.lt(evm.state.balance_of(tx.caller), total_upfront) {
         return rejected_tx_result(HaltReason.InvalidTransaction, tx.gas_limit)
     }
+
+    // Actual upfront deduction uses `effective_gas_price` + burned `blob_basefee * total_blob_gas`.
+    let actual_gas_upfront: blood_u256.U256 = blood_u256.wrapping_mul(
+        blood_u256.U256.from_u64(tx.gas_limit),
+        effective_gas_price,
+    )
+    let actual_blob_cost: blood_u256.U256 = if is_blob_tx {
+        blood_u256.wrapping_mul(blood_u256.U256.from_u64(total_blob_gas), evm.block.blob_basefee)
+    } else {
+        blood_u256.ZERO
+    }
+    let upfront_deduct: blood_u256.U256 = blood_u256.wrapping_add(actual_gas_upfront, actual_blob_cost)
 
     let target: Address = match tx.to {
         .Some(a) => a
@@ -153,8 +234,8 @@ priv fn Evm.transact_inner(mut evm: Evm, move tx: TxEnv, commit: bool) -> Execut
     evm.state.begin_tx(evm.spec, tx.caller, target, evm.block.coinbase, tx.access_list)
     let outer_cp: Checkpoint = evm.state.checkpoint()
 
-    // Deduct upfront gas fee and increment sender nonce (persist even on revert/halt).
-    evm.state.sub_balance(tx.caller, max_gas_fee)
+    // Deduct upfront gas + blob fee and increment sender nonce (persist even on revert/halt).
+    evm.state.sub_balance(tx.caller, upfront_deduct)
     let _prev_nonce = evm.state.inc_nonce(tx.caller)
 
     let exec_gas_limit: u64 = tx.gas_limit - intrinsic
@@ -188,7 +269,7 @@ priv fn Evm.transact_inner(mut evm: Evm, move tx: TxEnv, commit: bool) -> Execut
                     code_address: target,
                     origin: tx.origin,
                     value: tx.value,
-                    gas_price: tx.gas_price,
+                    gas_price: effective_gas_price,
                     calldata: Vec.new<u8>(),
                     code: move tx.data,
                     jumpdests: move jd,
@@ -285,7 +366,7 @@ priv fn Evm.transact_inner(mut evm: Evm, move tx: TxEnv, commit: bool) -> Execut
                     code_address: target,
                     origin: tx.origin,
                     value: tx.value,
-                    gas_price: tx.gas_price,
+                    gas_price: effective_gas_price,
                     calldata: move tx.data,
                     code: move code_vec,
                     jumpdests: move jd_vec,
@@ -335,23 +416,27 @@ priv fn Evm.transact_inner(mut evm: Evm, move tx: TxEnv, commit: bool) -> Execut
     let final_used: u64 = raw_used - refunded
     let final_rem: u64 = tx.gas_limit - final_used
 
-    // Refund unused gas (`final_rem * tx.gas_price`) to caller and credit coinbase tip.
+    // Refund unused gas (`final_rem * effective_gas_price`) to caller and credit coinbase tip.
     let refund_wei: blood_u256.U256 = blood_u256.wrapping_mul(
         blood_u256.U256.from_u64(final_rem),
-        tx.gas_price,
+        effective_gas_price,
     )
     evm.state.add_balance(tx.caller, refund_wei)
 
     let tip_price: blood_u256.U256 = if evm.spec.has_cancun() {
-        blood_u256.wrapping_sub(tx.gas_price, evm.block.basefee)
+        blood_u256.wrapping_sub(effective_gas_price, evm.block.basefee)
     } else {
-        tx.gas_price
+        effective_gas_price
     }
     let coinbase_fee: blood_u256.U256 = blood_u256.wrapping_mul(
         blood_u256.U256.from_u64(final_used),
         tip_price,
     )
     evm.state.add_balance(evm.block.coinbase, coinbase_fee)
+    if evm.spec.has_spurious_dragon() {
+        // EIP-161: coinbase is always touched at tx settlement even if tip == 0.
+        let _cb = evm.state.touch_account(evm.block.coinbase, false)
+    }
 
     let logs_out: Vec<Log> = Vec.with_capacity<Log>(evm.state.logs.len())
     for i in 0..evm.state.logs.len() {
@@ -379,6 +464,7 @@ priv fn Evm.transact_inner(mut evm: Evm, move tx: TxEnv, commit: bool) -> Execut
 
     ExecutionResult {
         outcome: move outcome,
+        tx_invalid: false,
         gas_used: final_used,
         gas_refunded: refunded,
         gas_remaining: final_rem,
